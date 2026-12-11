@@ -1,0 +1,4 @@
+[toolchain]
+# Pinned: the esp 1.100 nightly toolchain (Nov 2026) produces Xtensa binaries that hang before
+# main on the ESP32-S3. Install with: espup install --toolchain-version 1.95.0.0 --name esp195
+channel = "esp195"

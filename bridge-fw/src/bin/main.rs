@@ -108,11 +108,23 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(usb_tx_task(usb_tx).unwrap());
     spawner.spawn(usb_rx_task(usb_rx).unwrap());
     emit(alloc::vec![D2H_HELLO, VERSION]);
+    // Give the host a window to connect before the radio comes up, so boot problems in the
+    // Wi-Fi init are reported over USB (see the reset reason in the PING reply).
+    Timer::after(Duration::from_millis(1500)).await;
+    log(&alloc::format!("boot step: wifi controller init (last reset: {:?})", esp_hal::system::reset_reason()));
+    Timer::after(Duration::from_millis(50)).await;
 
     let mut controller = WifiController::new(peripherals.WIFI, Default::default()).expect("wifi init");
+    log("boot step: set_config station");
+    Timer::after(Duration::from_millis(50)).await;
     // Start station mode right away so scanning works before any connect.
     let boot_cfg = controller.set_config(&Config::Station(StationConfig::default()));
+    log("boot step: station started");
+    Timer::after(Duration::from_millis(50)).await;
     let _ = controller.set_power_saving(esp_radio::wifi::PowerSaveMode::None);
+    // Limit TX power (units of 0.25 dBm). Full power (20 dBm) TX bursts can brown out boards
+    // with a weak supply path (e.g. M5Stack StickS3 PMIC). 13 dBm is plenty at room scale.
+    let _ = controller.set_max_tx_power(52);
     let iface = Interface::station();
 
     let rng = esp_hal::rng::Rng::new();
@@ -232,7 +244,19 @@ fn handle_host_msg(m: &[u8]) {
         H2D_SEND_CTRL_PORT => {
             let _ = TO_CTRL_PORT.try_send(p.to_vec());
         }
-        H2D_PING => emit(alloc::vec![D2H_HELLO, VERSION]),
+        H2D_PING => {
+            emit(alloc::vec![D2H_HELLO, VERSION]);
+            let mut m = alloc::string::String::new();
+            let _ = core::fmt::write(
+                &mut m,
+                format_args!(
+                    "boot: reset reason {:?}, up {} ms",
+                    esp_hal::system::reset_reason(),
+                    embassy_time::Instant::now().as_millis()
+                ),
+            );
+            log(&m);
+        }
         H2D_BENCH if p.len() >= 4 => BENCH_REQ.signal(u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
         H2D_SET_TARGET if p.len() >= 4 => {
             TARGET_OVERRIDE.store(u32::from_be_bytes([p[0], p[1], p[2], p[3]]), Ordering::Relaxed)

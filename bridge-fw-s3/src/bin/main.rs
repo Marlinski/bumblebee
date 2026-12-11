@@ -1,0 +1,1 @@
+../../../bridge-fw/src/bin/main.rs
