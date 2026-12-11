@@ -22,6 +22,9 @@ struct Cli {
     /// Go through the ESP32 USB bridge on this serial port (e.g. /dev/ttyACM0) instead of the PC's WiFi
     #[arg(long, global = true)]
     esp: Option<String>,
+    /// Rotate the displayed video 180 degrees (camera mounted upside down)
+    #[arg(long, global = true)]
+    flip: bool,
     /// Drone WiFi SSID for the ESP32 bridge to join (see `esp-scan`)
     #[arg(long, global = true)]
     ssid: Option<String>,
@@ -150,6 +153,7 @@ impl Conn {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    FLIP.store(cli.flip, Ordering::Relaxed);
     let conn = Conn { ip: cli.ip, esp: cli.esp, ssid: cli.ssid, password: cli.password };
     match cli.cmd {
         Cmd::Probe { seconds, snapshot } => probe(&conn, seconds, snapshot),
@@ -303,7 +307,7 @@ fn run_mission(conn: &Conn, file: &PathBuf, record: Option<PathBuf>, dry_run: bo
     let mut rec = record.map(|d| Recorder::new(&d)).transpose()?;
     let mut viewer = if show {
         eprintln!("[view] ESC = abort mission and land | SPACE = emergency stop (motors off)");
-        Some(Viewer::new("bumblebee mission")?)
+        Some(Viewer::new("bumblebee mission").map(|mut v| { v.flip = FLIP.load(Ordering::Relaxed); v })?)
     } else {
         None
     };
@@ -404,7 +408,7 @@ fn diag(conn: &Conn, seconds: u64) -> Result<()> {
 fn view(conn: &Conn, record: Option<PathBuf>) -> Result<()> {
     let (drone, rx) = conn.drone()?;
     eprintln!("[view] read-only video via {} | R record | P snapshot | ESC quit", drone.link().describe());
-    let mut v = Viewer::new("bumblebee view")?;
+    let mut v = Viewer::new("bumblebee view").map(|mut v| { v.flip = FLIP.load(Ordering::Relaxed); v })?;
     let mut rec = record.map(|d| Recorder::new(&d)).transpose()?;
     let mut last: Option<VideoFrame> = None;
     let mut last_title = Instant::now();
@@ -465,6 +469,8 @@ Keys (AZERTY or QWERTY):
   F flip (in the direction held, default forward) | H headless toggle
   V switch camera | R record toggle | P snapshot | ESC land and quit";
 
+static FLIP: AtomicBool = AtomicBool::new(false);
+
 const TRIM_FILE: &str = "bumblebee-trim.txt";
 
 fn load_trim() -> Trim {
@@ -484,7 +490,7 @@ fn fly(conn: &Conn, record: Option<PathBuf>) -> Result<()> {
     let (drone, rx) = conn.drone()?;
     drone.set_trim(load_trim());
     eprintln!("trim: {:?}", drone.trim());
-    let mut v = Viewer::new("bumblebee")?;
+    let mut v = Viewer::new("bumblebee").map(|mut v| { v.flip = FLIP.load(Ordering::Relaxed); v })?;
     let mut rec: Option<Recorder> = record.map(|d| Recorder::new(&d)).transpose()?;
     let mut speed = 1.0f32 / 3.0;
     let mut last_print = Instant::now();

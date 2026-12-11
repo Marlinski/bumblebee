@@ -9,6 +9,8 @@ pub struct Viewer {
     buf: Vec<u32>,
     w: usize,
     h: usize,
+    /// Rotate the displayed image by 180 degrees (camera mounted upside down).
+    pub flip: bool,
 }
 
 impl Viewer {
@@ -20,7 +22,7 @@ impl Viewer {
             WindowOptions { resize: true, scale_mode: ScaleMode::AspectRatioStretch, ..Default::default() },
         )?;
         win.set_target_fps(60);
-        Ok(Viewer { win, buf: vec![0; 640 * 480], w: 640, h: 480 })
+        Ok(Viewer { win, buf: vec![0; 640 * 480], w: 640, h: 480, flip: false })
     }
 
     /// Decode a JPEG frame into the window buffer (shown at the next `update`).
@@ -31,6 +33,9 @@ impl Viewer {
             self.buf.resize(self.w * self.h, 0);
             for (d, p) in self.buf.iter_mut().zip(img.pixels()) {
                 *d = (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32;
+            }
+            if self.flip {
+                self.buf.reverse(); // reversing row-major pixels == 180 degree rotation
             }
         }
     }
