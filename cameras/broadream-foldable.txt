@@ -1,10 +1,12 @@
+# Broadream foldable, RAW (upside-down) 640x360 image. calibrate --dist-coeffs 2, 116 views,
+# tilt up to 58 deg, RMS 0.71 px. tilt_deg (camera pitch on the airframe) is a guess.
 width = 640
 height = 360
-fx = 854.4265223673192
-fy = 852.0743655079415
-cx = 341.52186697155645
-cy = 160.52866880221177
-k1 = 0.02014035308827291
-k2 = 0
+fx = 692.44676795143
+fy = 695.912043196985
+cx = 324.6377323769132
+cy = 217.06187162110547
+k1 = 0.004821184693209486
+k2 = 0.030531025224451402
 k3 = 0
 tilt_deg = 15

@@ -61,7 +61,7 @@ fn gaussian_blur(g: &Gray, sigma: f32) -> FloatImg {
 /// Adaptive threshold, 4-connected dark components, quad corners by farthest-point search,
 /// then corners of two different quads that coincide become one candidate (their midpoint).
 /// Returns (candidates, typical quad side in px).
-fn quad_corners(g: &Gray, c_off: i32) -> (Vec<V2>, f64) {
+fn quad_corners(g: &Gray, c_off: i32, erode: usize) -> (Vec<V2>, f64) {
     let (w, h) = (g.w, g.h);
     // integral image for the local mean
     let mut ii = vec![0u32; (w + 1) * (h + 1)];
@@ -83,12 +83,22 @@ fn quad_corners(g: &Gray, c_off: i32) -> (Vec<V2>, f64) {
             dark[y * w + x] = (g.at(x, y) as i32) < mean - c_off;
         }
     }
-    // erode once so squares touching at a corner are split
-    let mut er = vec![false; w * h];
-    for y in 1..h - 1 {
-        for x in 1..w - 1 {
-            let i = y * w + x;
-            er[i] = dark[i] && dark[i - 1] && dark[i + 1] && dark[i - w] && dark[i + w];
+    // erode so squares touching at a corner are split
+    let mut er = dark;
+    for _ in 0..erode {
+        let mut e2 = vec![false; w * h];
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let i = y * w + x;
+                e2[i] = er[i] && er[i - 1] && er[i + 1] && er[i - w] && er[i + w];
+            }
+        }
+        er = e2;
+    }
+    if let Ok(path) = std::env::var("BB_MASK") {
+        if w == 640 && c_off == 10 && erode == 1 {
+            let img = image::GrayImage::from_fn(w as u32, h as u32, |x, y| image::Luma([if er[y as usize * w + x as usize] { 0 } else { 255 }]));
+            let _ = img.save(path);
         }
     }
     let mut label = vec![u32::MAX; w * h];
@@ -157,7 +167,7 @@ fn quad_corners(g: &Gray, c_off: i32) -> (Vec<V2>, f64) {
                 continue;
             }
             let pa = quads[a][ka];
-            let lim = (0.4 * side).max(4.0);
+            let lim = (0.6 * side).max(2.0 * erode as f64 + 3.0);
             let mut best: Option<(f64, usize, usize)> = None;
             for b in a + 1..quads.len() {
                 for kb in 0..4 {
@@ -219,18 +229,47 @@ pub struct Detection {
 /// Find a full (nx x ny) inner-corner grid. `nx`, `ny` are inner corners (e.g. 9, 6).
 pub fn find_checkerboard(g: &Gray, nx: usize, ny: usize) -> Option<Detection> {
     let b = gaussian_blur(g, 0.8);
-    for c_off in [10, 5, 18] {
-        if let Some(d) = grow(g, &b, nx, ny, c_off) {
+    for (c_off, erode) in [(10, 1), (5, 1), (18, 1), (10, 2)] {
+        if let Some(d) = grow(g, &b, nx, ny, c_off, erode) {
+            return Some(d);
+        }
+    }
+    // small board: retry on a 2x upsampled image (more pixels per square for erosion/corners)
+    let g2 = upscale2(g);
+    let b2 = gaussian_blur(&g2, 1.2);
+    for (c_off, erode) in [(10, 1), (5, 1), (10, 2), (18, 2)] {
+        if let Some(mut d) = grow(&g2, &b2, nx, ny, c_off, erode) {
+            for c in d.corners.iter_mut() {
+                *c = (*c + V2::new(0.5, 0.5)) * 0.5 - V2::new(0.5, 0.5);
+            }
             return Some(d);
         }
     }
     None
 }
 
-fn grow(g: &Gray, b: &FloatImg, nx: usize, ny: usize, c_off: i32) -> Option<Detection> {
-    let (pts, side) = quad_corners(g, c_off);
+fn upscale2(g: &Gray) -> Gray {
+    let (w, h) = (g.w * 2, g.h * 2);
+    let mut data = vec![0u8; w * h];
+    for y in 0..h {
+        let fy = ((y as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (g.h - 1) as f32);
+        let y0 = (fy as usize).min(g.h - 2);
+        let ay = fy - y0 as f32;
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) / 2.0 - 0.5).clamp(0.0, (g.w - 1) as f32);
+            let x0 = (fx as usize).min(g.w - 2);
+            let ax = fx - x0 as f32;
+            let p = |xx, yy| g.at(xx, yy) as f32;
+            data[y * w + x] = (p(x0, y0) * (1.0 - ax) * (1.0 - ay) + p(x0 + 1, y0) * ax * (1.0 - ay) + p(x0, y0 + 1) * (1.0 - ax) * ay + p(x0 + 1, y0 + 1) * ax * ay) as u8;
+        }
+    }
+    Gray { w, h, data }
+}
+
+fn grow(g: &Gray, b: &FloatImg, nx: usize, ny: usize, c_off: i32, erode: usize) -> Option<Detection> {
+    let (pts, side) = quad_corners(g, c_off, erode);
     if std::env::var_os("BB_DEBUG").is_some() {
-        eprintln!("c={c_off}: {} corner candidates, square side {side:.1}px", pts.len());
+        eprintln!("c={c_off} e={erode} {}x: {} corner candidates, square side {side:.1}px", g.w / 640, pts.len());
     }
     if pts.len() < nx * ny {
         return None;
