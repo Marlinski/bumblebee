@@ -1,0 +1,648 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use minifb::{Key, KeyRepeat};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use bumblebee::drone::{Drone, Trim};
+use bumblebee::esp::EspLink;
+use bumblebee::protocol::{Sticks, VideoFrame, DEFAULT_DRONE_IP};
+use bumblebee::recorder::Recorder;
+use bumblebee::viewer::Viewer;
+use bumblebee::{mission, sim};
+
+#[derive(Parser)]
+#[command(about = "Control RCFPVPro WiFi drones (Broadream mini foldable & co.) from a computer")]
+struct Cli {
+    /// Drone IP (192.168.28.1, 192.168.25.1 or 192.168.24.1 for this protocol family)
+    #[arg(long, global = true, default_value = DEFAULT_DRONE_IP)]
+    ip: String,
+    /// Go through the ESP32 USB bridge on this serial port (e.g. /dev/ttyACM0) instead of the PC's WiFi
+    #[arg(long, global = true)]
+    esp: Option<String>,
+    /// Drone WiFi SSID for the ESP32 bridge to join (see `esp-scan`)
+    #[arg(long, global = true)]
+    ssid: Option<String>,
+    /// WiFi password (drones are usually open)
+    #[arg(long, global = true, default_value = "")]
+    password: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Read-only: request the video and report model / opflow / fps. Never sends flight commands.
+    Probe {
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+        /// Save the first frame here
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
+    /// Fly with the keyboard, video in a window.
+    Fly {
+        /// Record all frames to this directory (also toggled with R)
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    /// Record the video stream only (fly with the physical remote meanwhile).
+    Record {
+        out: PathBuf,
+        #[arg(long, default_value_t = 60)]
+        seconds: u64,
+    },
+    /// Run a mission script (see src/mission.rs for the syntax).
+    Mission {
+        file: PathBuf,
+        #[arg(long)]
+        record: Option<PathBuf>,
+        /// Only parse and print the mission
+        #[arg(long)]
+        dry_run: bool,
+        /// Don't open the video window
+        #[arg(long)]
+        no_view: bool,
+    },
+    /// Watch the video only (read-only: never sends flight commands). R = record, P = snapshot.
+    View {
+        #[arg(long)]
+        record: Option<PathBuf>,
+    },
+    /// List WiFi networks seen by the ESP32 bridge (find the drone's SSID).
+    EspScan,
+    /// Show the ESP32 bridge status (optionally joining --ssid).
+    EspStatus,
+    /// Measure ESP32 -> PC USB throughput (to know if full video fits).
+    EspBench {
+        #[arg(long, default_value_t = 2_000_000)]
+        bytes: u32,
+    },
+    /// Diagnose video lag: measures fps with control off / on (neutral frames, NO takeoff flag:
+    /// motors stay off). Run with the drone on the ground.
+    Diag {
+        #[arg(long, default_value_t = 6)]
+        seconds: u64,
+    },
+    /// Fake drone for testing without hardware (use --ip 127.0.0.2 on both sides).
+    FakeDrone {
+        #[arg(long)]
+        opflow: bool,
+        #[arg(long, default_value_t = 7)]
+        model: u8,
+        #[arg(long, default_value_t = 20)]
+        fps: u32,
+        /// Drift acceleration in m/s^2 (0 = perfectly calibrated drone)
+        #[arg(long, default_value_t = 0.15)]
+        drift: f64,
+        /// Write ground-truth poses to this CSV
+        #[arg(long)]
+        truth: Option<PathBuf>,
+    },
+}
+
+pub struct Conn {
+    ip: String,
+    esp: Option<String>,
+    ssid: Option<String>,
+    password: String,
+}
+
+impl Conn {
+    fn open_esp(&self) -> Result<Arc<EspLink>> {
+        let port = self.esp.as_deref().context("--esp <serial port> is required for this command")?;
+        let esp = Arc::new(EspLink::open(port)?);
+        eprintln!("[esp] bridge firmware v{} on {port}", esp.status().version.unwrap_or(0));
+        if let Some(ssid) = &self.ssid {
+            esp.connect_wifi(ssid, &self.password)?;
+        }
+        Ok(esp)
+    }
+
+    /// Open the drone through the selected transport.
+    fn drone(&self) -> Result<(Drone, Receiver<VideoFrame>)> {
+        match &self.esp {
+            None => Drone::connect(&self.ip),
+            Some(_) => {
+                if self.ssid.is_none() {
+                    eprintln!("[esp] no --ssid given: using the bridge's current WiFi (run `bumblebee --esp PORT esp-scan` to find the drone)");
+                }
+                let esp = self.open_esp()?;
+                let st = esp.wait_ready(Duration::from_secs(25))?;
+                if self.ip != DEFAULT_DRONE_IP {
+                    esp.set_target(self.ip.parse().context("bad --ip")?)?;
+                } else if st.target.is_unspecified() {
+                    esp.set_target(DEFAULT_DRONE_IP.parse()?)?;
+                }
+                esp.set_verbose(false);
+                Ok(Drone::with_link(esp))
+            }
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let conn = Conn { ip: cli.ip, esp: cli.esp, ssid: cli.ssid, password: cli.password };
+    match cli.cmd {
+        Cmd::Probe { seconds, snapshot } => probe(&conn, seconds, snapshot),
+        Cmd::Fly { record } => fly(&conn, record),
+        Cmd::Record { out, seconds } => record(&conn, &out, seconds),
+        Cmd::Mission { file, record, dry_run, no_view } => run_mission(&conn, &file, record, dry_run, !no_view),
+        Cmd::View { record } => view(&conn, record),
+        Cmd::Diag { seconds } => diag(&conn, seconds),
+        Cmd::EspScan => {
+            let esp = conn.open_esp()?;
+            let list = esp.scan()?;
+            println!("{:>5}  {:>3}  {:<6}  SSID", "RSSI", "CH", "AUTH");
+            for e in list {
+                println!("{:>5}  {:>3}  {:<6}  {}", e.rssi, e.channel, if e.open { "open" } else { "secure" }, e.ssid);
+            }
+            Ok(())
+        }
+        Cmd::EspStatus => {
+            let esp = conn.open_esp()?;
+            if conn.ssid.is_some() {
+                esp.wait_ready(Duration::from_secs(25))?;
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            let s = esp.status();
+            println!("{s:#?}\nstate: {}", s.state_str());
+            Ok(())
+        }
+        Cmd::EspBench { bytes } => {
+            let esp = conn.open_esp()?;
+            esp.set_verbose(false);
+            let bps = esp.bench(bytes)?;
+            println!("ESP32 -> PC USB throughput: {:.0} KB/s ({:.2} Mbit/s)", bps / 1024.0, bps * 8.0 / 1e6);
+            println!("MJPEG 640x480 @20fps needs ~400-800 KB/s.");
+            Ok(())
+        }
+        Cmd::FakeDrone { opflow, model, fps, drift, truth } => {
+            sim::run(sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth })
+        }
+    }
+}
+
+fn print_info(d: &Drone) {
+    let i = d.info();
+    eprintln!(
+        "video={} fps={:.1} ok={} dropped={} model={} opflow={} remote_photo={} remote_rec={} armed={}",
+        i.got_video, i.fps, i.frames_ok, i.frames_dropped, i.model_code, i.opflow, i.remote_photo_presses, i.remote_record_state, d.is_armed()
+    );
+}
+
+fn probe(conn: &Conn, seconds: u64, snapshot: Option<PathBuf>) -> Result<()> {
+    let (drone, rx) = conn.drone()?;
+    eprintln!("Requesting video via {} (no flight command is sent)...", drone.link().describe());
+    let end = Instant::now() + Duration::from_secs(seconds);
+    let mut first = true;
+    let mut last_print = Instant::now();
+    while Instant::now() < end {
+        if let Ok(f) = rx.recv_timeout(Duration::from_millis(200)) {
+            if first {
+                first = false;
+                let img = image::load_from_memory_with_format(&f.jpeg, image::ImageFormat::Jpeg)?;
+                eprintln!("first frame: {}x{}, {} bytes, flags={:?}", img.width(), img.height(), f.jpeg.len(), f.flags);
+                if let Some(p) = &snapshot {
+                    std::fs::write(p, &f.jpeg)?;
+                    eprintln!("saved {}", p.display());
+                }
+            }
+        }
+        if last_print.elapsed() > Duration::from_secs(1) {
+            print_info(&drone);
+            last_print = Instant::now();
+        }
+    }
+    if first {
+        eprintln!("No video received. Are you connected to the drone's WiFi? Try --ip 192.168.25.1 / 192.168.24.1, and check `ip addr`.");
+    }
+    Ok(())
+}
+
+fn record(conn: &Conn, out: &PathBuf, seconds: u64) -> Result<()> {
+    let (drone, rx) = conn.drone()?;
+    let mut rec = Recorder::new(out)?;
+    let end = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < end {
+        if let Ok(f) = rx.recv_timeout(Duration::from_millis(200)) {
+            rec.save(&f, Sticks::default())?;
+        }
+    }
+    print_info(&drone);
+    eprintln!("{} frames in {}", rec.count(), out.display());
+    Ok(())
+}
+
+fn ctrlc_flag() -> Result<Arc<AtomicBool>> {
+    let abort = Arc::new(AtomicBool::new(false));
+    let a = abort.clone();
+    ctrlc::set_handler(move || {
+        eprintln!("\n[ctrl-c] aborting -> landing");
+        a.store(true, Ordering::Relaxed);
+    })?;
+    Ok(abort)
+}
+
+fn run_mission(conn: &Conn, file: &PathBuf, record: Option<PathBuf>, dry_run: bool, show: bool) -> Result<()> {
+    let src = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
+    let steps = mission::parse(&src)?;
+    if dry_run {
+        for s in &steps {
+            println!("{s:?}");
+        }
+        return Ok(());
+    }
+    let abort = ctrlc_flag()?;
+    let (drone, rx) = conn.drone()?;
+    // Wait for video so we know which frame format (std / opflow) the drone wants.
+    let t0 = Instant::now();
+    while !drone.info().got_video {
+        if t0.elapsed() > Duration::from_secs(5) {
+            anyhow::bail!("no video from the drone after 5 s, refusing to fly blind (frame format unknown)");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    print_info(&drone);
+    let drone = Arc::new(drone);
+
+    // The mission runs on its own thread; the main thread shows video + records.
+    let mission_thread = {
+        let (drone, abort) = (drone.clone(), abort.clone());
+        std::thread::spawn(move || {
+            let res = mission::run(&drone, &steps, &abort);
+            if let Err(e) = &res {
+                eprintln!("[mission] {e} -> landing");
+                drone.neutral();
+                drone.land();
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            res
+        })
+    };
+
+    let mut rec = record.map(|d| Recorder::new(&d)).transpose()?;
+    let mut viewer = if show {
+        eprintln!("[view] ESC = abort mission and land | SPACE = emergency stop (motors off)");
+        Some(Viewer::new("bumblebee mission")?)
+    } else {
+        None
+    };
+    let mut last_title = Instant::now();
+    while !mission_thread.is_finished() {
+        match rx.recv_timeout(Duration::from_millis(15)) {
+            Ok(f) => {
+                if let Some(r) = rec.as_mut() {
+                    r.save(&f, Sticks::default())?;
+                }
+                if let Some(v) = viewer.as_mut() {
+                    v.set_frame(&f);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => {}
+        }
+        if let Some(v) = viewer.as_mut() {
+            v.update()?;
+            if v.pressed(Key::Space) {
+                drone.emergency_stop();
+                abort.store(true, Ordering::Relaxed);
+                eprintln!("EMERGENCY STOP");
+            }
+            if v.pressed(Key::Escape) || !v.is_open() {
+                abort.store(true, Ordering::Relaxed);
+            }
+            if last_title.elapsed() > Duration::from_millis(500) {
+                let i = drone.info();
+                v.win.set_title(&format!("bumblebee mission | {:.0} fps | model {} | opflow {}", i.fps, i.model_code, i.opflow));
+                last_title = Instant::now();
+            }
+        }
+    }
+    let res = mission_thread.join().map_err(|_| anyhow::anyhow!("mission thread panicked"))?;
+    if let Some(r) = rec {
+        eprintln!("recorded {} frames in {}", r.count(), r.dir().display());
+    }
+    res
+}
+
+fn diag(conn: &Conn, seconds: u64) -> Result<()> {
+    let esp = match &conn.esp {
+        Some(_) => {
+            let e = conn.open_esp()?;
+            e.wait_ready(Duration::from_secs(25))?;
+            e.set_verbose(false);
+            Some(e)
+        }
+        None => None,
+    };
+    let (drone, rx) = match &esp {
+        Some(e) => Drone::with_link(e.clone()),
+        None => conn.drone()?,
+    };
+    let measure = |label: &str| {
+        let t0 = Instant::now();
+        let i0 = drone.info();
+        let (d0, b0) = esp.as_ref().map(|e| (e.status().usb_dropped, e.status().usb_tx_bytes)).unwrap_or((0, 0));
+        while t0.elapsed() < Duration::from_secs(seconds) {
+            while rx.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let i1 = drone.info();
+        let ok = i1.frames_ok - i0.frames_ok;
+        let dropped = i1.frames_dropped - i0.frames_dropped;
+        let esp_s = esp
+            .as_ref()
+            .map(|e| {
+                let s = e.status();
+                format!(
+                    " | esp: usb {:.0} KB/s, dropped pkts {}, rssi {}",
+                    s.usb_tx_bytes.wrapping_sub(b0) as f64 / 1024.0 / seconds as f64,
+                    s.usb_dropped.wrapping_sub(d0),
+                    s.rssi
+                )
+            })
+            .unwrap_or_default();
+        println!("{label:<46} {:5.1} fps  ok={ok:<4} dropped={dropped:<4}{esp_s}", ok as f64 / seconds as f64);
+    };
+    std::thread::sleep(Duration::from_secs(2));
+    measure("1. control OFF");
+    drone.arm(); // neutral sticks, no flags: motors stay off
+    if let Some(e) = &esp {
+        *e.ctrl_keepalive.lock().unwrap() = Duration::ZERO;
+        measure("2. control ON, PC->ESP 25 msg/s (old behaviour)");
+        *e.ctrl_keepalive.lock().unwrap() = Duration::from_millis(200);
+        measure("3. control ON, PC->ESP 5 msg/s (new behaviour)");
+    } else {
+        measure("2. control ON (direct UDP)");
+    }
+    drone.disarm();
+    std::thread::sleep(Duration::from_secs(1));
+    measure("4. control OFF again");
+    Ok(())
+}
+
+fn view(conn: &Conn, record: Option<PathBuf>) -> Result<()> {
+    let (drone, rx) = conn.drone()?;
+    eprintln!("[view] read-only video via {} | R record | P snapshot | ESC quit", drone.link().describe());
+    let mut v = Viewer::new("bumblebee view")?;
+    let mut rec = record.map(|d| Recorder::new(&d)).transpose()?;
+    let mut last: Option<VideoFrame> = None;
+    let mut last_title = Instant::now();
+    while v.is_open() && !v.pressed(Key::Escape) {
+        let mut newest = None;
+        while let Ok(f) = rx.try_recv() {
+            if let Some(r) = rec.as_mut() {
+                r.save(&f, Sticks::default())?;
+            }
+            newest = Some(f);
+        }
+        if let Some(f) = newest {
+            v.set_frame(&f);
+            last = Some(f);
+        }
+        if v.pressed(Key::R) {
+            rec = match rec.take() {
+                Some(r) => {
+                    eprintln!("recording stopped: {} frames in {}", r.count(), r.dir().display());
+                    None
+                }
+                None => {
+                    let dir = PathBuf::from(format!("captures/{}", unix_ts()));
+                    eprintln!("recording to {}", dir.display());
+                    Some(Recorder::new(&dir)?)
+                }
+            };
+        }
+        if v.pressed(Key::P) {
+            if let Some(f) = &last {
+                std::fs::create_dir_all("captures")?;
+                let p = format!("captures/snap_{}.jpg", unix_ts());
+                std::fs::write(&p, &f.jpeg)?;
+                eprintln!("saved {p}");
+            }
+        }
+        if last_title.elapsed() > Duration::from_millis(500) {
+            let i = drone.info();
+            let r = if rec.is_some() { " | REC" } else { "" };
+            v.win.set_title(&format!("bumblebee view | {:.0} fps | ok {} dropped {}{r}", i.fps, i.frames_ok, i.frames_dropped));
+            last_title = Instant::now();
+        }
+        v.update()?;
+    }
+    if let Some(r) = rec {
+        eprintln!("recorded {} frames in {}", r.count(), r.dir().display());
+    }
+    Ok(())
+}
+
+const HELP: &str = "\
+Keys (AZERTY or QWERTY):
+  C gyro calibrate (on the ground, flat!) | T takeoff | L land | SPACE emergency stop (motors off!)
+  Z/W forward  S back  Q/A left  D right   (pitch / roll)
+  Up/Down throttle   Left/Right yaw
+  SHIFT + Z/Q/S/D or SHIFT + Left/Right: trim (compensate drift; saved in bumblebee-trim.txt) | 0 reset trim
+  1/2/3 speed low/mid/high (like the app: 1/3, 1/2, full; starts LOW)
+  F flip (in the direction held, default forward) | H headless toggle
+  V switch camera | R record toggle | P snapshot | ESC land and quit";
+
+const TRIM_FILE: &str = "bumblebee-trim.txt";
+
+fn load_trim() -> Trim {
+    let v: Vec<i32> = std::fs::read_to_string(TRIM_FILE)
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter_map(|x| x.parse().ok())
+        .collect();
+    match v[..] {
+        [roll, pitch, yaw] => Trim { roll, pitch, yaw },
+        _ => Trim::default(),
+    }
+}
+
+fn fly(conn: &Conn, record: Option<PathBuf>) -> Result<()> {
+    eprintln!("{HELP}");
+    let (drone, rx) = conn.drone()?;
+    drone.set_trim(load_trim());
+    eprintln!("trim: {:?}", drone.trim());
+    let mut v = Viewer::new("bumblebee")?;
+    let mut rec: Option<Recorder> = record.map(|d| Recorder::new(&d)).transpose()?;
+    let mut speed = 1.0f32 / 3.0;
+    let mut last_print = Instant::now();
+    let mut quit_at: Option<Instant> = None;
+    let mut sticks = Sticks::default();
+    let mut snap_n = 0;
+    let mut last_frame: Option<VideoFrame> = None;
+    let mut last_frame_at = Instant::now();
+    let mut link_lost = false;
+    let mut calibrated = false;
+
+    while v.is_open() {
+        if let Some(t) = quit_at {
+            if t.elapsed() > Duration::from_secs(2) {
+                break;
+            }
+        }
+        let win = &v.win;
+        let down = |k: &[Key]| k.iter().any(|k| win.is_key_down(*k));
+        let pressed = |k: &[Key]| k.iter().any(|k| win.is_key_pressed(*k, KeyRepeat::No));
+        let shift = down(&[Key::LeftShift, Key::RightShift]);
+
+        if pressed(&[Key::Space]) {
+            drone.emergency_stop();
+            eprintln!("EMERGENCY STOP");
+        }
+        if pressed(&[Key::T]) {
+            if !calibrated {
+                eprintln!("WARNING: takeoff without calibrating (C) this session — expect drift");
+            }
+            drone.takeoff();
+            eprintln!("takeoff");
+        }
+        if pressed(&[Key::L]) {
+            drone.land();
+            eprintln!("land");
+        }
+        if pressed(&[Key::C]) {
+            drone.calibrate();
+            calibrated = true;
+            eprintln!("calibrate");
+        }
+        if pressed(&[Key::H]) {
+            drone.set_headless(!drone.headless());
+            eprintln!("headless={}", drone.headless());
+        }
+        if pressed(&[Key::V]) {
+            drone.switch_camera()?;
+        }
+        if pressed(&[Key::Key1]) {
+            speed = 1.0 / 3.0;
+            eprintln!("speed low");
+        }
+        if pressed(&[Key::Key2]) {
+            speed = 0.5;
+            eprintln!("speed mid");
+        }
+        if pressed(&[Key::Key3]) {
+            speed = 1.0;
+            eprintln!("speed high");
+        }
+        if pressed(&[Key::R]) {
+            rec = match rec.take() {
+                Some(r) => {
+                    eprintln!("recording stopped: {} frames in {}", r.count(), r.dir().display());
+                    None
+                }
+                None => {
+                    let dir = PathBuf::from(format!("captures/{}", unix_ts()));
+                    eprintln!("recording to {}", dir.display());
+                    Some(Recorder::new(&dir)?)
+                }
+            };
+        }
+        if pressed(&[Key::P]) {
+            if let Some(f) = &last_frame {
+                std::fs::create_dir_all("captures")?;
+                let p = format!("captures/snap_{}_{snap_n}.jpg", unix_ts());
+                std::fs::write(&p, &f.jpeg)?;
+                snap_n += 1;
+                eprintln!("saved {p}");
+            }
+        }
+        if pressed(&[Key::Escape]) && quit_at.is_none() {
+            drone.neutral();
+            if drone.is_armed() {
+                drone.land();
+            }
+            quit_at = Some(Instant::now());
+            eprintln!("landing and quitting...");
+        }
+
+        // Trim (shift + direction), step 2 like the app.
+        let mut t = drone.trim();
+        let before = t;
+        if shift {
+            if pressed(&[Key::Z, Key::W]) { t.pitch += 2; }
+            if pressed(&[Key::S]) { t.pitch -= 2; }
+            if pressed(&[Key::D]) { t.roll += 2; }
+            if pressed(&[Key::Q, Key::A]) { t.roll -= 2; }
+            if pressed(&[Key::Right]) { t.yaw += 2; }
+            if pressed(&[Key::Left]) { t.yaw -= 2; }
+        }
+        if pressed(&[Key::Key0, Key::NumPad0]) {
+            t = Trim::default();
+        }
+        if t != before {
+            drone.set_trim(t);
+            let t = drone.trim();
+            let _ = std::fs::write(TRIM_FILE, format!("{} {} {}\n", t.roll, t.pitch, t.yaw));
+            eprintln!("trim roll={} pitch={} yaw={}", t.roll, t.pitch, t.yaw);
+        }
+
+        let amp = (127.0 * speed) as i32;
+        let axis = |pos: bool, neg: bool| if shift { 0 } else { (pos as i32 - neg as i32) * amp };
+        let pitch = axis(down(&[Key::Z, Key::W]), down(&[Key::S]));
+        let roll = axis(down(&[Key::D]), down(&[Key::Q, Key::A]));
+        let thr = axis(down(&[Key::Up]), down(&[Key::Down]));
+        let yaw = axis(down(&[Key::Right]), down(&[Key::Left]));
+        if pressed(&[Key::F]) {
+            let (r, p) = if roll == 0 && pitch == 0 { (0, 1) } else { (roll, pitch) };
+            drone.flip(r, p);
+            eprintln!("flip");
+        } else if quit_at.is_none() {
+            let s = Sticks::from_offsets(roll, pitch, thr, yaw);
+            if s != sticks {
+                sticks = s;
+                drone.set_sticks(s);
+            }
+        }
+
+        // Latest frame only.
+        let mut newest = None;
+        while let Ok(f) = rx.try_recv() {
+            newest = Some(f);
+        }
+        if let Some(f) = newest {
+            if let Some(r) = rec.as_mut() {
+                r.save(&f, sticks)?;
+            }
+            v.set_frame(&f);
+            last_frame = Some(f);
+            last_frame_at = Instant::now();
+            if link_lost {
+                link_lost = false;
+                eprintln!("video back");
+            }
+        }
+        if last_frame.is_some() && !link_lost && last_frame_at.elapsed() > Duration::from_millis(1500) {
+            link_lost = true;
+            eprintln!("!!! LINK LOST: no video for 1.5 s (drone off? out of range? battery?) !!!");
+        }
+        v.update()?;
+
+        if last_print.elapsed() > Duration::from_millis(500) {
+            print_info(&drone);
+            let i = drone.info();
+            let t = drone.trim();
+            let state = if link_lost { "!!! LINK LOST !!!".to_string() } else { format!("{:.0} fps", i.fps) };
+            let r = if rec.is_some() { " | REC" } else { "" };
+            v.win.set_title(&format!(
+                "bumblebee | {state} | speed {:.0}% | trim r{} p{} y{} | {}{r}",
+                speed * 100.0,
+                t.roll,
+                t.pitch,
+                t.yaw,
+                if drone.is_armed() { "armed" } else { "idle" }
+            ));
+            last_print = Instant::now();
+        }
+    }
+    Ok(())
+}
+
+fn unix_ts() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}

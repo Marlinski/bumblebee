@@ -1,0 +1,10 @@
+# Petit carré de test, open-loop
+calibrate
+takeoff
+hover 1
+repeat 4
+  move pitch=50 for 1
+  hover 0.5
+  move yaw=70 for 1
+end
+land

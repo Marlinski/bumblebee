@@ -1,0 +1,22 @@
+# build outputs
+/target
+bridge-fw/target
+bridge-proto/target
+
+# third-party / proprietary material from reverse engineering (never commit)
+/apk
+/download
+/decompiled
+*.apk
+jadx.log
+
+# personal data: flight captures (images of the home), logs, device backups
+/captures
+/backups
+*.log
+
+# local tooling
+/.playwright-mcp
+.claude/
+xcopter-trim.txt
+bumblebee-trim.txt
