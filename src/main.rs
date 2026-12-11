@@ -87,6 +87,11 @@ enum Cmd {
         seconds: u64,
     },
     /// Fake drone for testing without hardware (use --ip 127.0.0.2 on both sides).
+    /// Write a printable A4 checkerboard (SVG, and PDF if rsvg-convert is installed)
+    CalibPattern {
+        #[arg(default_value = "checkerboard.svg")]
+        out: PathBuf,
+    },
     FakeDrone {
         #[arg(long)]
         opflow: bool,
@@ -178,6 +183,17 @@ fn main() -> Result<()> {
             let bps = esp.bench(bytes)?;
             println!("ESP32 -> PC USB throughput: {:.0} KB/s ({:.2} Mbit/s)", bps / 1024.0, bps * 8.0 / 1e6);
             println!("MJPEG 640x480 @20fps needs ~400-800 KB/s.");
+            Ok(())
+        }
+        Cmd::CalibPattern { out } => {
+            let b = bumblebee::calib::pattern::Board::default();
+            std::fs::write(&out, b.to_svg())?;
+            println!("wrote {}", out.display());
+            let pdf = out.with_extension("pdf");
+            if std::process::Command::new("rsvg-convert").args(["-f", "pdf", "-o"]).arg(&pdf).arg(&out).status().is_ok_and(|s| s.success()) {
+                println!("wrote {}", pdf.display());
+            }
+            println!("Print at 100% / actual size (no 'fit to page'), check the 50 mm ruler, keep it flat.");
             Ok(())
         }
         Cmd::FakeDrone { opflow, model, fps, drift, truth } => {
