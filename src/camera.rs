@@ -14,6 +14,7 @@ pub struct Camera {
     /// Radial distortion (k1, k2), normalized coordinates. 0 for the simulator.
     pub k1: f64,
     pub k2: f64,
+    pub k3: f64,
     /// Camera pitched down from the drone's forward axis, degrees.
     pub tilt_deg: f64,
 }
@@ -22,7 +23,7 @@ impl Camera {
     /// Pinhole from horizontal field of view.
     pub fn from_hfov(width: u32, height: u32, hfov_deg: f64, tilt_deg: f64) -> Self {
         let fx = (width as f64 / 2.0) / (hfov_deg.to_radians() / 2.0).tan();
-        Camera { width, height, fx, fy: fx, cx: width as f64 / 2.0, cy: height as f64 / 2.0, k1: 0.0, k2: 0.0, tilt_deg }
+        Camera { width, height, fx, fy: fx, cx: width as f64 / 2.0, cy: height as f64 / 2.0, k1: 0.0, k2: 0.0, k3: 0.0, tilt_deg }
     }
 
     /// Camera used by the simulator (and as a first guess for the real drone until calibrated).
@@ -33,12 +34,12 @@ impl Camera {
     /// Pixel -> normalized image coordinates (undistorted).
     pub fn unproject(&self, u: f64, v: f64) -> (f64, f64) {
         let (mut x, mut y) = ((u - self.cx) / self.fx, (v - self.cy) / self.fy);
-        if self.k1 != 0.0 || self.k2 != 0.0 {
+        if self.k1 != 0.0 || self.k2 != 0.0 || self.k3 != 0.0 {
             // a few fixed-point iterations to invert the radial model
             let (xd, yd) = (x, y);
-            for _ in 0..5 {
+            for _ in 0..20 {
                 let r2 = x * x + y * y;
-                let f = 1.0 + self.k1 * r2 + self.k2 * r2 * r2;
+                let f = self.radial(r2);
                 x = xd / f;
                 y = yd / f;
             }
@@ -48,9 +49,13 @@ impl Camera {
 
     /// Normalized -> pixel (with distortion).
     pub fn project_normalized(&self, x: f64, y: f64) -> (f64, f64) {
-        let r2 = x * x + y * y;
-        let f = 1.0 + self.k1 * r2 + self.k2 * r2 * r2;
+        let f = self.radial(x * x + y * y);
         (self.fx * x * f + self.cx, self.fy * y * f + self.cy)
+    }
+
+    #[inline]
+    fn radial(&self, r2: f64) -> f64 {
+        1.0 + r2 * (self.k1 + r2 * (self.k2 + r2 * self.k3))
     }
 
     /// Simple `key = value` text format.
@@ -70,6 +75,7 @@ impl Camera {
                 "cy" => c.cy = v,
                 "k1" => c.k1 = v,
                 "k2" => c.k2 = v,
+                "k3" => c.k3 = v,
                 "tilt_deg" => c.tilt_deg = v,
                 _ => {}
             }
@@ -82,8 +88,8 @@ impl Camera {
         std::fs::write(
             path,
             format!(
-                "width = {}\nheight = {}\nfx = {}\nfy = {}\ncx = {}\ncy = {}\nk1 = {}\nk2 = {}\ntilt_deg = {}\n",
-                c.width, c.height, c.fx, c.fy, c.cx, c.cy, c.k1, c.k2, c.tilt_deg
+                "width = {}\nheight = {}\nfx = {}\nfy = {}\ncx = {}\ncy = {}\nk1 = {}\nk2 = {}\nk3 = {}\ntilt_deg = {}\n",
+                c.width, c.height, c.fx, c.fy, c.cx, c.cy, c.k1, c.k2, c.k3, c.tilt_deg
             ),
         )?;
         Ok(())

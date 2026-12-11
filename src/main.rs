@@ -90,6 +90,24 @@ enum Cmd {
         seconds: u64,
     },
     /// Fake drone for testing without hardware (use --ip 127.0.0.2 on both sides).
+    /// Calibrate the camera from a recording of the checkerboard (see `calib-pattern`)
+    Calibrate {
+        /// Recording directory (from `view --record` / `record`)
+        dir: PathBuf,
+        /// Measured size of one printed square, in millimetres
+        #[arg(long, default_value_t = 25.0)]
+        square_mm: f64,
+        #[arg(long, default_value_t = 40)]
+        max_views: usize,
+        /// Number of radial distortion coefficients (k1..k3) to estimate
+        #[arg(long, default_value_t = 2)]
+        dist_coeffs: usize,
+        /// Camera pitch down from the drone's forward axis (degrees), stored in the file
+        #[arg(long, default_value_t = 15.0)]
+        tilt_deg: f64,
+        #[arg(long, default_value = "camera.txt")]
+        out: PathBuf,
+    },
     /// Write a printable A4 checkerboard (SVG, and PDF if rsvg-convert is installed)
     CalibPattern {
         #[arg(default_value = "checkerboard.svg")]
@@ -188,6 +206,9 @@ fn main() -> Result<()> {
             println!("ESP32 -> PC USB throughput: {:.0} KB/s ({:.2} Mbit/s)", bps / 1024.0, bps * 8.0 / 1e6);
             println!("MJPEG 640x480 @20fps needs ~400-800 KB/s.");
             Ok(())
+        }
+        Cmd::Calibrate { dir, square_mm, max_views, dist_coeffs, tilt_deg, out } => {
+            bumblebee::calib::run::run(&dir, square_mm, max_views, dist_coeffs, tilt_deg, &out).map(|_| ())
         }
         Cmd::CalibPattern { out } => {
             let b = bumblebee::calib::pattern::Board::default();
