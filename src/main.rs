@@ -180,6 +180,12 @@ enum Cmd {
         #[arg(long)]
         truth: Option<PathBuf>,
     },
+    /// Print a task-oriented cheat sheet (recipes, keys, files)
+    Cheat {
+        /// Layout width (default: $COLUMNS or the terminal width)
+        #[arg(long)]
+        width: Option<usize>,
+    },
 }
 
 pub struct Conn {
@@ -288,6 +294,7 @@ fn main() -> Result<()> {
             println!("Print at 100% / actual size (no 'fit to page'), check the 50 mm ruler, keep it flat.");
             Ok(())
         }
+        Cmd::Cheat { width } => Ok(bumblebee::cheat::print(width)?),
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
         Cmd::RtspProbe { port, path, seconds, view, snapshot } => rtsp_probe(&conn, port, &path, seconds, view, snapshot),
         Cmd::Scene { dir, snapshot, kf } => {

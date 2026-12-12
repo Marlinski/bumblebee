@@ -8,6 +8,7 @@ Control of cheap WiFi drones from a PC. Two app protocols are supported, selecte
 
 ```
 cargo build --release
+bumblebee cheat                 # task-oriented cheat sheet (recipes, keys, files)
 ```
 
 ## Option A: the PC joins the drone's WiFi
