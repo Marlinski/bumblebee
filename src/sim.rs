@@ -1,8 +1,10 @@
 //! Fake drone speaking the same UDP protocol, to test the client without hardware.
 //! Listens on <ip>:7080, streams a synthetic MJPEG scene that moves with the sticks.
+//! `--drone kyufo`: see [`crate::sim_kyufo`].
 
 use crate::camera::Camera;
 use crate::protocol::*;
+pub use crate::sim_kyufo::{run_kyufo, KyufoVariant};
 use crate::sim3d::{render, SimDrone, World};
 use nalgebra::Vector3;
 use std::io::Write;

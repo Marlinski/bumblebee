@@ -9,6 +9,7 @@ pub mod recorder;
 pub mod scene;
 pub mod scene_view;
 pub mod sim;
+pub mod sim_kyufo;
 pub mod sim3d;
 pub mod slam;
 pub mod viewer;

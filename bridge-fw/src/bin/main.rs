@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use bridge_proto::*;
 use core::cell::RefCell;
 use core::net::Ipv4Addr;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_net::udp::{PacketMetadata, UdpSocket};
@@ -36,6 +36,7 @@ use esp_radio::wifi::{AuthenticationMethod, AuthenticationMethodConfig, Config, 
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+/// Default drone port (RCFPV); `H2D_SET_PORTS` changes it.
 const DRONE_PORT: u16 = 7080;
 const CTRL_PORT: u16 = 7060;
 const VIDEO_PORT: u16 = 7070;
@@ -51,7 +52,7 @@ macro_rules! mk_static {
 // ---------- shared state ----------
 static USB_TX: Channel<Raw, Vec<u8>, 64> = Channel::new();
 static USB_TX_BYTES: AtomicU32 = AtomicU32::new(0);
-static TO_VIDEO_PORT: Channel<Raw, Vec<u8>, 4> = Channel::new();
+static TO_VIDEO_PORT: Channel<Raw, Vec<u8>, 8> = Channel::new();
 static TO_CTRL_PORT: Channel<Raw, Vec<u8>, 4> = Channel::new();
 static CONNECT_REQ: Signal<Raw, (String, String)> = Signal::new();
 static SCAN_REQ: Signal<Raw, ()> = Signal::new();
@@ -64,6 +65,9 @@ static GATEWAY: AtomicU32 = AtomicU32::new(0);
 static TARGET_OVERRIDE: AtomicU32 = AtomicU32::new(0);
 static USB_DROPPED: AtomicU32 = AtomicU32::new(0);
 static UDP_RX: AtomicU32 = AtomicU32::new(0);
+static DRONE_PORT_CFG: AtomicU32 = AtomicU32::new(DRONE_PORT as u32);
+/// Relay video-port datagrams as is (non-RCFPV drones), see `H2D_SET_PORTS`.
+static RAW_VIDEO: AtomicBool = AtomicBool::new(false);
 
 struct Ctrl {
     period_ms: u8,
@@ -92,7 +96,7 @@ fn target() -> IpEndpoint {
     let o = TARGET_OVERRIDE.load(Ordering::Relaxed);
     let g = GATEWAY.load(Ordering::Relaxed);
     let ip = if o != 0 { Ipv4Addr::from(o) } else if g != 0 { Ipv4Addr::from(g) } else { DEFAULT_TARGET };
-    IpEndpoint::new(ip.into(), DRONE_PORT)
+    IpEndpoint::new(ip.into(), DRONE_PORT_CFG.load(Ordering::Relaxed) as u16)
 }
 
 #[esp_rtos::main]
@@ -260,6 +264,11 @@ fn handle_host_msg(m: &[u8]) {
         H2D_BENCH if p.len() >= 4 => BENCH_REQ.signal(u32::from_le_bytes([p[0], p[1], p[2], p[3]])),
         H2D_SET_TARGET if p.len() >= 4 => {
             TARGET_OVERRIDE.store(u32::from_be_bytes([p[0], p[1], p[2], p[3]]), Ordering::Relaxed)
+        }
+        H2D_SET_PORTS if p.len() >= 3 => {
+            let port = u16::from_le_bytes([p[0], p[1]]);
+            DRONE_PORT_CFG.store(if port == 0 { DRONE_PORT } else { port } as u32, Ordering::Relaxed);
+            RAW_VIDEO.store(p[2] & SET_PORTS_RAW_VIDEO != 0, Ordering::Relaxed);
         }
         _ => {}
     }
@@ -468,8 +477,9 @@ async fn video_sock_task(stack: Stack<'static>) {
     // Video arrives in bursts of ~20-30 packets per frame: big RX buffer.
     let rx_meta = mk_static!([PacketMetadata; 48], [PacketMetadata::EMPTY; 48]);
     let rx_buf = mk_static!([u8; 48 * 1024], [0; 48 * 1024]);
-    let tx_meta = mk_static!([PacketMetadata; 4], [PacketMetadata::EMPTY; 4]);
-    let tx_buf = mk_static!([u8; 512], [0; 512]);
+    // KY UFO fragment ACKs (~40/s) can reach ~1 KB on big frames.
+    let tx_meta = mk_static!([PacketMetadata; 8], [PacketMetadata::EMPTY; 8]);
+    let tx_buf = mk_static!([u8; 4096], [0; 4096]);
     let mut sock = UdpSocket::new(stack, rx_meta, rx_buf, tx_meta, tx_buf);
     sock.bind(VIDEO_PORT).unwrap();
     let mut buf = [0u8; 1500];
@@ -484,7 +494,13 @@ async fn video_sock_task(stack: Stack<'static>) {
                 // missing packet ruins a whole JPEG. So admission is decided per *frame*, at its
                 // first packet: forward it only if the queue can hold the whole frame,
                 // otherwise drop the whole frame. Result: fewer fps, but every frame intact.
-                if n >= 4 {
+                if RAW_VIDEO.load(Ordering::Relaxed) {
+                    // Other protocols retransmit lost fragments themselves: just don't block.
+                    if USB_TX.is_full() {
+                        USB_DROPPED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                } else if n >= 4 {
                     let (fid, last, seq) = (buf[0], buf[1] == 1, buf[2]);
                     if seq == 1 {
                         dropping = if USB_TX.free_capacity() < frame_pkts + 2 { Some(fid) } else { None };

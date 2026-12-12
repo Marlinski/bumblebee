@@ -8,58 +8,26 @@
 //!   - control frames are sent from local port 7060, every 40 ms (20 ms on some models)
 //!   - video is requested from local port 7070; the drone streams MJPEG back to that port
 
+use super::{
+    Commands, ControlIn, ControlOut, DroneKind, DroneProtocol, Event, Ports, ProtoStatus, PulseDurations, Sticks,
+    VideoFlags, VideoFrame,
+};
+use std::time::{Duration, Instant};
+
 pub const DRONE_PORT: u16 = 7080;
 pub const LOCAL_CONTROL_PORT: u16 = 7060;
 pub const LOCAL_VIDEO_PORT: u16 = 7070;
 
+pub const PORTS: Ports =
+    Ports { drone: DRONE_PORT, local_control: LOCAL_CONTROL_PORT, local_video: LOCAL_VIDEO_PORT, single_socket: false };
+
 /// Default drone address for the main family.
 pub const DEFAULT_DRONE_IP: &str = "192.168.28.1";
-
-/// Sticks are centred at 0x80. Throttle at 0x80 = hold altitude (the drone has altitude hold).
-pub const CENTER: u8 = 0x80;
 
 pub const VIDEO_START: [u8; 7] = [0xCC, 0x5A, 0x01, 0x82, 0x02, 0x36, 0xB7];
 pub const VIDEO_STOP: [u8; 7] = [0xCC, 0x5A, 0x01, 0x82, 0x02, 0x37, 0xB6];
 /// Switch camera (front / bottom) on dual-camera models.
 pub const CAMERA_SWITCH: [u8; 7] = [0xCC, 0x5A, 0x01, 0x82, 0x02, 0x38, 0xB9];
-
-/// Command bits. They are encoded differently in the standard and optical-flow frames,
-/// so we keep a logical representation and map it when building a frame.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Commands {
-    pub takeoff: bool,
-    pub land: bool,
-    pub emergency_stop: bool,
-    pub flip: bool,
-    pub calibrate_gyro: bool,
-    pub headless: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Sticks {
-    /// Right stick X: >0x80 = right.
-    pub roll: u8,
-    /// Right stick Y: >0x80 = forward.
-    pub pitch: u8,
-    /// Left stick Y: >0x80 = up.
-    pub throttle: u8,
-    /// Left stick X: rotation.
-    pub yaw: u8,
-}
-
-impl Default for Sticks {
-    fn default() -> Self {
-        Sticks { roll: CENTER, pitch: CENTER, throttle: CENTER, yaw: CENTER }
-    }
-}
-
-impl Sticks {
-    /// Build from signed offsets in [-127, 127] around the centre.
-    pub fn from_offsets(roll: i32, pitch: i32, throttle: i32, yaw: i32) -> Self {
-        let f = |v: i32| (CENTER as i32 + v).clamp(0, 255) as u8;
-        Sticks { roll: f(roll), pitch: f(pitch), throttle: f(throttle), yaw: f(yaw) }
-    }
-}
 
 fn xor(bytes: &[u8]) -> u8 {
     bytes.iter().fold(0, |a, b| a ^ b)
@@ -117,33 +85,6 @@ pub fn opflow_mode_base(model_code: u8) -> u8 {
     if is_fast_model(model_code) { 10 } else { 0 }
 }
 
-/// Decoded content of the 4th byte of each video packet.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VideoFlags {
-    /// Photo button pressed on the physical remote.
-    pub photo_button: bool,
-    /// Record button state on the physical remote (toggles).
-    pub record_button: bool,
-    /// Unknown, the app stores it (W0) — probably a dual camera / camera state bit.
-    pub bit2: bool,
-    /// The drone has an optical flow sensor; it expects 26-byte control frames.
-    pub opflow: bool,
-    /// "user_code": drone model identifier (high nibble).
-    pub model_code: u8,
-}
-
-impl VideoFlags {
-    pub fn from_byte(b: u8) -> Self {
-        VideoFlags {
-            photo_button: b & 1 != 0,
-            record_button: b & 2 != 0,
-            bit2: b & 4 != 0,
-            opflow: b & 8 != 0,
-            model_code: b >> 4,
-        }
-    }
-}
-
 /// The video "encryption": one byte per packet is inverted.
 /// Symmetric, so it also encrypts (used by the simulator).
 pub fn video_xor_in_place(pkt: &mut [u8]) {
@@ -153,14 +94,6 @@ pub fn video_xor_in_place(pkt: &mut [u8]) {
     }
     let idx = ((pkt[0] as u64 * pkt[2] as u64 + 10) * 6666) % (len as u64 - 8) + 6;
     pkt[idx as usize] ^= 0xFF;
-}
-
-/// A complete JPEG frame from the drone.
-#[derive(Debug, Clone)]
-pub struct VideoFrame {
-    pub frame_id: u8,
-    pub flags: VideoFlags,
-    pub jpeg: Vec<u8>,
 }
 
 /// Reassembles video packets: `[frame_id, is_last, seq (1-based), flags, payload...]`.
@@ -259,6 +192,116 @@ pub fn parse_control(f: &[u8]) -> Option<(Sticks, u8)> {
             Some((Sticks { roll: f[7], pitch: f[8], throttle: f[9], yaw: f[10] }, f[11]))
         }
         _ => None,
+    }
+}
+
+/// [`DroneProtocol`] for the RCFPV family: what MainActivityDecode does.
+#[derive(Default)]
+pub struct RcfpvProtocol {
+    asm: VideoAssembler,
+    last_frame: Option<Instant>,
+    last_start: Option<Instant>,
+    opflow: bool,
+    model_code: u8,
+    prev_photo: bool,
+    photo_presses: u64,
+    record_state: bool,
+}
+
+impl RcfpvProtocol {
+    fn fast(&self) -> bool {
+        self.opflow && is_fast_model(self.model_code)
+    }
+}
+
+impl DroneProtocol for RcfpvProtocol {
+    fn kind(&self) -> DroneKind {
+        DroneKind::Rcfpv
+    }
+
+    fn poll(&mut self, now: Instant) -> Vec<Vec<u8>> {
+        // (Re)request the stream until frames flow.
+        let stale = |t: Option<Instant>| t.is_none_or(|t| now.duration_since(t) > Duration::from_secs(1));
+        if stale(self.last_frame) && stale(self.last_start) {
+            self.last_start = Some(now);
+            return vec![VIDEO_START.to_vec()];
+        }
+        Vec::new()
+    }
+
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(200)
+    }
+
+    fn on_packet(&mut self, pkt: &[u8], now: Instant) -> Vec<Event> {
+        // Replies from the command port start with 5A CC (optical-flow settings readback).
+        if pkt.len() >= 2 && pkt[0] == 0x5A && pkt[1] == 0xCC {
+            return vec![Event::Log(format!("settings reply: {:02X?}", pkt))];
+        }
+        let Some(frame) = self.asm.push(pkt) else { return Vec::new() };
+        self.last_frame = Some(now);
+        self.opflow = frame.flags.opflow;
+        self.model_code = frame.flags.model_code;
+        if frame.flags.photo_button && !self.prev_photo {
+            self.photo_presses += 1;
+        }
+        self.prev_photo = frame.flags.photo_button;
+        self.record_state = frame.flags.record_button;
+        vec![Event::Frame(frame)]
+    }
+
+    fn control(&mut self, input: ControlIn) -> Option<ControlOut> {
+        if !input.armed {
+            return None;
+        }
+        let (s, c) = (input.sticks, input.cmds);
+        // Failsafe = what the ESP32 bridge sends by itself if this program dies.
+        // Standard frame: neutral sticks + LAND. Opflow frame: land is a *toggle*
+        // (it would take off if already landed), so only neutral sticks = hover in
+        // place; after 3 s the bridge stops sending and the drone's own link-loss
+        // behaviour applies.
+        let (frame, failsafe) = if self.opflow {
+            let mb = opflow_mode_base(self.model_code);
+            let keep = Commands { headless: c.headless, ..Default::default() };
+            (opflow_frame(s, c, mb).to_vec(), opflow_frame(input.neutral, keep, mb).to_vec())
+        } else {
+            let land = Commands { land: true, headless: c.headless, ..Default::default() };
+            (standard_frame(s, c).to_vec(), standard_frame(input.neutral, land).to_vec())
+        };
+        Some(ControlOut { frame, failsafe, period_ms: if self.fast() { 20 } else { 40 } })
+    }
+
+    fn control_period(&self) -> Duration {
+        Duration::from_millis(if self.fast() { 20 } else { 40 })
+    }
+
+    fn camera_switch(&mut self) -> Option<Vec<u8>> {
+        Some(CAMERA_SWITCH.to_vec())
+    }
+
+    fn video_stop(&self) -> Option<Vec<u8>> {
+        Some(VIDEO_STOP.to_vec())
+    }
+
+    fn status(&self) -> ProtoStatus {
+        ProtoStatus {
+            variant: "rcfpv",
+            opflow: self.opflow,
+            model_code: self.model_code,
+            frames_ok: self.asm.frames_ok,
+            frames_dropped: self.asm.frames_dropped,
+            remote_photo_presses: self.photo_presses,
+            remote_record_state: self.record_state,
+            telemetry: Default::default(),
+        }
+    }
+
+    fn pulses(&self) -> PulseDurations {
+        PulseDurations {
+            command: Duration::from_millis(1000),
+            calibrate: Duration::from_millis(1000),
+            flip: Duration::from_millis(600),
+        }
     }
 }
 

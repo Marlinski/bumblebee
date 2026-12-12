@@ -4,7 +4,8 @@
 //! Message = `[type][payload...]`. Multi-byte integers are little-endian.
 #![no_std]
 
-pub const VERSION: u8 = 1;
+/// 1: RCFPV only. 2: adds `H2D_SET_PORTS` (other drone families).
+pub const VERSION: u8 = 2;
 
 // ---- PC -> ESP32 ----
 /// `[ssid_len][ssid][password]` — empty password = open network. Reconnects forever.
@@ -26,6 +27,12 @@ pub const H2D_PING: u8 = 0x07;
 pub const H2D_BENCH: u8 = 0x08;
 /// `[a][b][c][d]`: override drone IP (default: DHCP gateway). 0.0.0.0 = back to gateway.
 pub const H2D_SET_TARGET: u8 = 0x09;
+/// (v2) `[drone_port u16][flags]`: UDP port on the drone everything is sent to (default 7080),
+/// and `SET_PORTS_RAW_VIDEO` = relay every datagram received on port 7070 as is (no RCFPV
+/// per-frame admission; packets are only dropped when the USB queue is full). Sent by the
+/// host before anything else; reset to RCFPV defaults at boot.
+pub const H2D_SET_PORTS: u8 = 0x0A;
+pub const SET_PORTS_RAW_VIDEO: u8 = 0x01;
 
 // ---- ESP32 -> PC ----
 /// `[version]` sent at boot and in reply to PING.
