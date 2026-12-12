@@ -6,6 +6,8 @@ pub mod link;
 pub mod mission;
 pub mod protocol;
 pub mod recorder;
+pub mod scene;
+pub mod scene_view;
 pub mod sim;
 pub mod sim3d;
 pub mod slam;

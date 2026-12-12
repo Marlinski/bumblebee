@@ -113,6 +113,30 @@ enum Cmd {
         #[arg(default_value = "checkerboard.svg")]
         out: PathBuf,
     },
+    /// Build a 3D map (SLAM) from a recording, a folder of JPEGs, or the live video (--live),
+    /// save it as a scene folder, then open the 3D viewer
+    Map {
+        /// Recording dir (frames.csv + images/) or a folder of .jpg files
+        source: Option<PathBuf>,
+        /// Map from the live drone video instead (read-only, no flight command)
+        #[arg(long)]
+        live: bool,
+        #[arg(long, default_value = "cameras/broadream-foldable.txt")]
+        camera: PathBuf,
+        /// Scene output dir (default: <source>/scene, or captures/map_<time> when live)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Do not open the 3D viewer at the end
+        #[arg(long)]
+        no_view: bool,
+    },
+    /// Open a saved 3D scene in the viewer
+    Scene {
+        dir: PathBuf,
+        /// Render the default view to this JPEG instead of opening a window
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+    },
     FakeDrone {
         #[arg(long)]
         opflow: bool,
@@ -221,10 +245,88 @@ fn main() -> Result<()> {
             println!("Print at 100% / actual size (no 'fit to page'), check the 50 mm ruler, keep it flat.");
             Ok(())
         }
+        Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
+        Cmd::Scene { dir, snapshot } => {
+            let scene = bumblebee::scene::Scene::load(&dir)?;
+            bumblebee::scene_view::run_opts(&scene, &dir, "bumblebee scene", snapshot.as_deref())
+        }
         Cmd::FakeDrone { opflow, model, fps, drift, truth } => {
             sim::run(sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth })
         }
     }
+}
+
+fn map_cmd(conn: &Conn, source: Option<PathBuf>, live: bool, camera: &std::path::Path, out: Option<PathBuf>, no_view: bool) -> Result<()> {
+    use bumblebee::scene::Mapper;
+    use bumblebee::slam::tracker::{Slam, SlamConfig};
+    let cam = bumblebee::camera::Camera::load(camera)?;
+    let mut mapper = Mapper::new(Slam::new(cam, SlamConfig::default()));
+    let status = |m: &Mapper, r: &bumblebee::slam::tracker::FrameResult| {
+        format!("frame {} {:?} tracked {} | {} keyframes {} points | {:.0} ms", m.frames(), r.state, r.tracked, m.slam.map.kfs.len(), m.slam.map.good_points().count(), r.ms)
+    };
+    let out = if live {
+        if source.is_some() {
+            anyhow::bail!("give either a source or --live, not both");
+        }
+        let (drone, rx) = conn.drone()?;
+        eprintln!("[map] live SLAM on video via {} (no flight command is sent) | ESC: stop and save", drone.link().describe());
+        let mut v = Viewer::new("bumblebee map").map(|mut v| { v.flip = FLIP.load(Ordering::Relaxed); v })?;
+        let t0 = Instant::now();
+        let mut last_title = Instant::now();
+        while v.is_open() && !v.pressed(Key::Escape) {
+            // always process the newest frame: if the SLAM is slower than the video, skip frames
+            let mut newest = None;
+            while let Ok(f) = rx.try_recv() {
+                newest = Some(f);
+            }
+            if let Some(f) = newest {
+                let r = mapper.feed(&f.jpeg, t0.elapsed().as_secs_f64())?;
+                v.set_frame(&f);
+                if last_title.elapsed() > Duration::from_millis(300) {
+                    v.win.set_title(&format!("bumblebee map | {}", status(&mapper, &r)));
+                    last_title = Instant::now();
+                }
+            }
+            v.update()?;
+        }
+        out.unwrap_or_else(|| PathBuf::from(format!("captures/map_{}", unix_ts())))
+    } else {
+        let src = source.context("give a recording dir / jpg folder, or --live")?;
+        let csv = src.join("frames.csv");
+        let frames: Vec<(f64, PathBuf)> = if csv.exists() {
+            std::fs::read_to_string(&csv)?
+                .lines()
+                .skip(1)
+                .filter_map(|l| {
+                    let f: Vec<&str> = l.split(',').collect();
+                    Some((f.get(1)?.parse().ok()?, src.join(f.get(7)?)))
+                })
+                .collect()
+        } else {
+            let mut v: Vec<PathBuf> = std::fs::read_dir(&src)?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("jpg") || x.eq_ignore_ascii_case("jpeg")))
+                .collect();
+            v.sort();
+            v.into_iter().enumerate().map(|(i, p)| (i as f64 / 20.0, p)).collect()
+        };
+        anyhow::ensure!(!frames.is_empty(), "no frames found in {}", src.display());
+        eprintln!("[map] {} frames from {}", frames.len(), src.display());
+        for (i, (t, p)) in frames.iter().enumerate() {
+            let r = mapper.feed(&std::fs::read(p)?, *t)?;
+            if i % 100 == 0 || i + 1 == frames.len() {
+                eprintln!("[map] {}", status(&mapper, &r));
+            }
+        }
+        out.unwrap_or_else(|| src.join("scene"))
+    };
+    let scene = mapper.scene();
+    scene.save(&out, &mapper.images)?;
+    eprintln!("[map] scene saved to {} ({} points, {} keyframes) — reopen with `bumblebee scene {}`", out.display(), scene.points.len(), scene.kfs.len(), out.display());
+    if !no_view {
+        bumblebee::scene_view::run(&scene, &out, "bumblebee scene")?;
+    }
+    Ok(())
 }
 
 fn print_info(d: &Drone) {

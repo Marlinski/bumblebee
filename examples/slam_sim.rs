@@ -3,7 +3,6 @@
 use bumblebee::camera::Camera;
 use bumblebee::sim3d::{camera_axes, render, World};
 use bumblebee::slam::eval::ate_rmse;
-use bumblebee::slam::features::Gray;
 use bumblebee::slam::tracker::{Slam, SlamConfig, State};
 use nalgebra::{Isometry3, Matrix3, Rotation3, Translation3, UnitQuaternion, Vector3};
 
@@ -34,7 +33,7 @@ fn main() {
     let fps = 20.0;
     let world = World::living_room();
     let cam = Camera::sim_default();
-    let mut slam = Slam::new(cam, SlamConfig::default());
+    let mut mapper = bumblebee::scene::Mapper::new(Slam::new(cam, SlamConfig::default()));
     let mut rgb = vec![0u8; (cam.width * cam.height * 3) as usize];
     let (mut est, mut truth) = (Vec::new(), Vec::new());
     let mut rots: Vec<(usize, nalgebra::UnitQuaternion<f64>, nalgebra::UnitQuaternion<f64>)> = Vec::new();
@@ -44,8 +43,11 @@ fn main() {
         let t = i as f64 / fps;
         let (p, yaw) = traj(t);
         render(&world, &cam, &p, yaw, &mut rgb);
-        let g = Gray::from_rgb(&rgb, cam.width as usize, cam.height as usize);
-        let r = slam.process(&g);
+        // go through JPEG like the real video path
+        let mut jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85).encode(&rgb, cam.width, cam.height, image::ExtendedColorType::Rgb8).unwrap();
+        let r = mapper.feed(&jpg, t).unwrap();
+        let slam = &mapper.slam;
         times.push(r.ms);
         states[r.state as usize] += 1;
         if let Some(pose) = r.pose {
@@ -70,6 +72,11 @@ fn main() {
             eprintln!("rot frame {i}: true {:.1} deg, est {:.1} deg, err {:.1} deg", dt.angle().to_degrees(), de.angle().to_degrees(), (dt.inverse() * de).angle().to_degrees());
         }
     }
+    let slam = &mapper.slam;
+    if let Ok(dir) = std::env::var("SCENE") {
+        mapper.scene().save(std::path::Path::new(&dir), &mapper.images).unwrap();
+        eprintln!("scene saved to {dir}");
+    }
     times.sort_by(|a, b| a.total_cmp(b));
     println!(
         "frames {n}: init {} tracking {} lost {} | time median {:.1} ms, p95 {:.1} ms, max {:.1} ms",
@@ -79,6 +86,15 @@ fn main() {
     println!("keyframes {}, map points {}", slam.map.kfs.len(), slam.map.good_points().count());
     match ate_rmse(&est, &truth) {
         Some((e, a)) => {
+            if let Ok(path) = std::env::var("EXPORT") {
+                // world-aligned map + trajectories as JSON for visualization
+                let r = |v: f64| (v * 1000.0).round() / 1000.0;
+                let pts: Vec<String> = slam.map.good_points().map(|p| { let q = a.apply(&p.pos); format!("[{},{},{}]", r(q.x), r(q.y), r(q.z)) }).collect();
+                let tr: Vec<String> = truth.iter().step_by(3).map(|q| format!("[{},{},{}]", r(q.x), r(q.y), r(q.z))).collect();
+                let es: Vec<String> = est.iter().step_by(3).map(|p| { let q = a.apply(p); format!("[{},{},{}]", r(q.x), r(q.y), r(q.z)) }).collect();
+                let kfs: Vec<String> = slam.keyframe_centers().iter().map(|p| { let q = a.apply(p); format!("[{},{},{}]", r(q.x), r(q.y), r(q.z)) }).collect();
+                std::fs::write(&path, format!("{{\"points\":[{}],\"truth\":[{}],\"est\":[{}],\"kfs\":[{}],\"ate\":{:.4}}}", pts.join(","), tr.join(","), es.join(","), kfs.join(","), e)).unwrap();
+            }
             let path: f64 = truth.windows(2).map(|w| (w[1] - w[0]).norm()).sum();
             println!("ATE (sim3-aligned) = {:.3} m over {:.1} m of path ({:.1}%), scale {:.3}", e, path, 100.0 * e / path, a.s);
         }
