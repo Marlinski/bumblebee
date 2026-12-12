@@ -203,13 +203,18 @@ impl Conn {
 
     /// Open the drone through the selected transport.
     fn drone(&self) -> Result<(Drone, Receiver<VideoFrame>)> {
+        self.drone_esp().map(|(d, rx, _)| (d, rx))
+    }
+
+    /// Like `drone`, also returning the ESP32 bridge when one is used.
+    fn drone_esp(&self) -> Result<(Drone, Receiver<VideoFrame>, Option<Arc<EspLink>>)> {
         let (d, rx, esp) = self.drone_inner()?;
         if self.kind == DroneKind::KyufoRtsp {
             // video needs an RTSP session (TCP) beside the UDP protocol
             let running = Arc::new(AtomicBool::new(true));
-            std::mem::forget(bumblebee::rtsp::spawn_session(esp, self.ip.clone(), 7070, "webcam".into(), 7070, running));
+            std::mem::forget(bumblebee::rtsp::spawn_session(esp.clone(), self.ip.clone(), 7070, "webcam".into(), 7070, running));
         }
-        Ok((d, rx))
+        Ok((d, rx, esp))
     }
 
     fn drone_inner(&self) -> Result<(Drone, Receiver<VideoFrame>, Option<Arc<EspLink>>)> {
@@ -686,22 +691,7 @@ fn run_mission(conn: &Conn, file: &PathBuf, record: Option<PathBuf>, dry_run: bo
 }
 
 fn diag(conn: &Conn, seconds: u64) -> Result<()> {
-    let esp = match &conn.esp {
-        Some(_) => {
-            let e = conn.open_esp()?;
-            e.wait_ready(Duration::from_secs(25))?;
-            e.set_verbose(false);
-            Some(e)
-        }
-        None => None,
-    };
-    let (drone, rx) = match &esp {
-        Some(e) => {
-            e.set_ports(conn.kind.ports())?;
-            Drone::with_link(e.clone(), conn.kind.new_protocol())
-        }
-        None => conn.drone()?,
-    };
+    let (drone, rx, esp) = conn.drone_esp()?;
     let measure = |label: &str| {
         let t0 = Instant::now();
         let i0 = drone.info();
