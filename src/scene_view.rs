@@ -1,8 +1,8 @@
 //! Interactive 3D viewer for a [`Scene`] (CPU software rendering in a minifb window).
 //!
 //! Mouse: left-drag orbit, right-drag pan, wheel zoom.
-//! Keys: arrows orbit, W/S zoom, C cameras, I keyframe images, T trajectory, P points,
-//! +/- point size, R reset view, ESC quit. Redraws only when something changes.
+//! Keys: arrows orbit, W/S zoom, M textured mesh, C cameras, I keyframe images, T trajectory, P points,
+//! N / B jump to the next / previous keyframe camera viewpoint, +/- point size, R reset view, ESC quit. Redraws only when something changes.
 
 use crate::scene::Scene;
 use crate::slam::geometry::V3;
@@ -83,6 +83,48 @@ impl Raster {
             }
         }
     }
+    /// Perspective-correct textured triangle with z-buffer.
+    fn tri(&mut self, v: &[V3; 3], uv: &[[f32; 2]; 3], tex: &Thumb) {
+        let (Some(a), Some(b), Some(c)) = (self.project(&v[0]), self.project(&v[1]), self.project(&v[2])) else { return };
+        let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        if area.abs() < 1e-9 {
+            return;
+        }
+        let x0 = a.0.min(b.0).min(c.0).floor().max(0.0) as i64;
+        let x1 = a.0.max(b.0).max(c.0).ceil().min(W as f64 - 1.0) as i64;
+        let y0 = a.1.min(b.1).min(c.1).floor().max(0.0) as i64;
+        let y1 = a.1.max(b.1).max(c.1).ceil().min(H as f64 - 1.0) as i64;
+        if x0 > x1 || y0 > y1 || (x1 - x0) * (y1 - y0) > (W * H) as i64 {
+            return;
+        }
+        let iz = [1.0 / a.2 as f64, 1.0 / b.2 as f64, 1.0 / c.2 as f64];
+        let (tw, th) = (tex.w as f64, tex.h as f64);
+        for y in y0..=y1 {
+            let py = y as f64 + 0.5;
+            for x in x0..=x1 {
+                let px = x as f64 + 0.5;
+                let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
+                let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let q = w0 * iz[0] + w1 * iz[1] + w2 * iz[2];
+                let z = (1.0 / q) as f32;
+                let i = y as usize * W + x as usize;
+                if z >= self.z[i] {
+                    continue;
+                }
+                let u = (w0 * iz[0] * uv[0][0] as f64 + w1 * iz[1] * uv[1][0] as f64 + w2 * iz[2] * uv[2][0] as f64) / q;
+                let v = (w0 * iz[0] * uv[0][1] as f64 + w1 * iz[1] * uv[1][1] as f64 + w2 * iz[2] * uv[2][1] as f64) / q;
+                let tx = ((u * tw) as usize).min(tex.w - 1);
+                let ty = ((v * th) as usize).min(tex.h - 1);
+                self.z[i] = z;
+                self.buf[i] = tex.px[ty * tex.w + tx];
+            }
+        }
+    }
+
     fn line(&mut self, a: &V3, b: &V3, c: u32) {
         let (Some(pa), Some(pb)) = (self.project(a), self.project(b)) else { return };
         let n = ((pb.0 - pa.0).abs().max((pb.1 - pa.1).abs()) as usize).clamp(1, 4000);
@@ -104,6 +146,11 @@ pub fn run(scene: &Scene, dir: &std::path::Path, title: &str) -> Result<()> {
 }
 
 pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Option<&std::path::Path>) -> Result<()> {
+    run_full(scene, dir, title, snapshot, None)
+}
+
+/// `start_kf`: start from that keyframe's camera viewpoint.
+pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Option<&std::path::Path>, start_kf: Option<usize>) -> Result<()> {
     // scene extent
     let n = scene.points.len().max(1) as f64;
     let center: V3 = if scene.points.is_empty() { V3::zeros() } else { scene.points.iter().map(|p| p.0).sum::<V3>() / n };
@@ -133,6 +180,18 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
         })
         .collect();
 
+    // full-resolution textures for the mesh
+    let mut textures: std::collections::HashMap<usize, Thumb> = std::collections::HashMap::new();
+    for t in &scene.mesh {
+        if textures.contains_key(&t.kf) {
+            continue;
+        }
+        if let Ok(img) = image::open(dir.join("images").join(&scene.kfs[t.kf].image)) {
+            let img = img.to_rgb8();
+            let px = img.pixels().map(|p| rgb([p[0], p[1], p[2]])).collect();
+            textures.insert(t.kf, Thumb { w: img.width() as usize, h: img.height() as usize, px });
+        }
+    }
     let up = scene.up();
     let e1 = {
         let a = if up.x.abs() < 0.9 { V3::x() } else { V3::y() };
@@ -147,6 +206,22 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
     };
     let mut view = View { target: center, yaw: 0.0, pitch: 0.0, dist: 1.0, e1, e2, up };
     reset(&mut view);
+    // put the orbit camera at keyframe k's position, looking where it looked
+    let kf_view = |v: &mut View, k: usize| {
+        let twc = scene.kfs[k].pose.inverse();
+        let eye = twc.translation.vector;
+        let fwd = twc.rotation * V3::z();
+        let d = extent * 0.05;
+        v.target = eye + fwd * d;
+        v.dist = d;
+        let back = -fwd;
+        v.pitch = back.dot(&v.up).clamp(-1.0, 1.0).asin().clamp(-1.5, 1.5);
+        v.yaw = back.dot(&v.e2).atan2(back.dot(&v.e1));
+    };
+    let mut cur_kf = start_kf.unwrap_or(0).min(scene.kfs.len().saturating_sub(1));
+    if start_kf.is_some() && !scene.kfs.is_empty() {
+        kf_view(&mut view, cur_kf);
+    }
 
     let mut win = match snapshot {
         Some(_) => None,
@@ -156,7 +231,9 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             Some(w)
         }
     };
-    let (mut show_cams, mut show_imgs, mut show_traj, mut show_pts, mut psize) = (true, true, true, true, 2i64);
+    let has_mesh = !scene.mesh.is_empty();
+    let (mut show_cams, mut show_imgs, mut show_traj, mut show_pts, mut psize) = (true, !has_mesh, true, !has_mesh, 2i64);
+    let mut show_mesh = has_mesh;
     let mut dirty = true;
     let mut last_mouse: Option<(f32, f32)> = None;
     let mut r = Raster { buf: vec![0; W * H], z: vec![f32::INFINITY; W * H], f: W as f64 * 0.7, eye: V3::zeros(), right: V3::zeros(), cup: V3::zeros(), fwd: V3::zeros() };
@@ -207,7 +284,7 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                 dirty = true;
             }
         }
-        for (k, f) in [(Key::C, 0), (Key::I, 1), (Key::T, 2), (Key::P, 3), (Key::Equal, 4), (Key::NumPadPlus, 4), (Key::Minus, 5), (Key::NumPadMinus, 5), (Key::R, 6)] {
+        for (k, f) in [(Key::C, 0), (Key::I, 1), (Key::T, 2), (Key::P, 3), (Key::Equal, 4), (Key::NumPadPlus, 4), (Key::Minus, 5), (Key::NumPadMinus, 5), (Key::R, 6), (Key::M, 7), (Key::N, 8), (Key::B, 9)] {
             if win.is_key_pressed(k, KeyRepeat::No) {
                 match f {
                     0 => show_cams = !show_cams,
@@ -216,6 +293,13 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                     3 => show_pts = !show_pts,
                     4 => psize = (psize + 1).min(8),
                     5 => psize = (psize - 1).max(1),
+                    7 => show_mesh = !show_mesh,
+                    8 | 9 if !scene.kfs.is_empty() => {
+                        let n = scene.kfs.len();
+                        cur_kf = if f == 8 { (cur_kf + 1) % n } else { (cur_kf + n - 1) % n };
+                        kf_view(&mut view, cur_kf);
+                    }
+                    8 | 9 => {}
                     _ => reset(&mut view),
                 }
                 dirty = true;
@@ -241,6 +325,13 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                 let a = i as f64 * gs;
                 r.line(&(o + e1 * a - e2 * (gn as f64 * gs)), &(o + e1 * a + e2 * (gn as f64 * gs)), c_grid);
                 r.line(&(o + e2 * a - e1 * (gn as f64 * gs)), &(o + e2 * a + e1 * (gn as f64 * gs)), c_grid);
+            }
+        }
+        if show_mesh {
+            for t in &scene.mesh {
+                if let Some(tex) = textures.get(&t.kf) {
+                    r.tri(&t.v, &t.uv, tex);
+                }
             }
         }
         if show_pts {
@@ -301,8 +392,9 @@ pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             return Ok(());
         };
         win.set_title(&format!(
-            "{title} | {} pts, {} keyframes | drag: orbit, right-drag: pan, wheel: zoom | C cams I images T traj P points +/- size R reset",
+            "{title} | {} pts, {} triangles, {} keyframes | drag: orbit, right-drag: pan, wheel: zoom | M mesh C cams I images T traj P points N/B keyframe view +/- size R reset",
             pts.len(),
+            scene.mesh.len(),
             scene.kfs.len()
         ));
         win.update_with_buffer(&r.buf, W, H)?;

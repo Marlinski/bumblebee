@@ -106,6 +106,7 @@ dependencies = [
  "bridge-proto",
  "clap",
  "ctrlc",
+ "delaunator",
  "image",
  "minifb",
  "nalgebra",
@@ -259,6 +260,15 @@ dependencies = [
  "dispatch2",
  "nix 0.32.0",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "delaunator"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e1ee323c1275374f7e612d3724d12707079fb6a2117349fe144def656f5a880"
+dependencies = [
+ "robust",
 ]
 
 [[package]]
@@ -839,6 +849,12 @@ checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
 ]
+
+[[package]]
+name = "robust"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 
 [[package]]
 name = "rustix"

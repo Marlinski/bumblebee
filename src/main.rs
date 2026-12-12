@@ -138,6 +138,9 @@ enum Cmd {
         /// Render the default view to this JPEG instead of opening a window
         #[arg(long)]
         snapshot: Option<PathBuf>,
+        /// Start from this keyframe camera's viewpoint
+        #[arg(long)]
+        kf: Option<usize>,
     },
     /// Fake drone for testing without hardware (use --ip 127.0.0.2 on both sides).
     FakeDrone {
@@ -259,9 +262,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
-        Cmd::Scene { dir, snapshot } => {
+        Cmd::Scene { dir, snapshot, kf } => {
             let scene = bumblebee::scene::Scene::load(&dir)?;
-            bumblebee::scene_view::run_opts(&scene, &dir, "bumblebee scene", snapshot.as_deref())
+            bumblebee::scene_view::run_full(&scene, &dir, "bumblebee scene", snapshot.as_deref(), kf)
         }
         Cmd::FakeDrone { opflow, variant, loss, model, fps, drift, truth } => {
             let cfg = sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth };

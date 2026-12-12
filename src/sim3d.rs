@@ -47,6 +47,29 @@ impl World {
         }
     }
 
+    /// Distance from `p` to the nearest visible surface (room faces or furniture box surface).
+    pub fn surface_distance(&self, p: &V3) -> f64 {
+        let r = &self.room;
+        let mut d = f64::INFINITY;
+        for a in 0..3 {
+            d = d.min((p[a] - r.min[a]).abs()).min((r.max[a] - p[a]).abs());
+        }
+        for f in &self.furniture {
+            // distance to the box surface (inside or outside)
+            let mut out = 0.0f64;
+            let mut inside = f64::INFINITY;
+            for a in 0..3 {
+                let e = (f.min[a] - p[a]).max(p[a] - f.max[a]);
+                if e > 0.0 {
+                    out += e * e;
+                }
+                inside = inside.min((p[a] - f.min[a]).min(f.max[a] - p[a]));
+            }
+            d = d.min(if out > 0.0 { out.sqrt() } else { inside.max(0.0) });
+        }
+        d
+    }
+
     /// Is `p` closer than `margin` to a wall/ceiling or inside furniture (+margin)?
     pub fn collides(&self, p: &V3, margin: f64) -> bool {
         let r = &self.room;

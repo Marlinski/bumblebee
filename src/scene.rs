@@ -6,6 +6,7 @@
 //! - `trajectory.csv`  frame,t,x,y,z                            (camera centres of tracked frames)
 //! - `camera.txt`      intrinsics used
 //! - `images/kf_NNNN.jpg` keyframe images (raw camera orientation)
+//! - `mesh.obj` + `mesh.mtl` textured triangle mesh (each triangle textured by one keyframe image)
 
 use crate::camera::Camera;
 use crate::slam::geometry::{Pose, V3};
@@ -25,11 +26,20 @@ pub struct SceneKf {
     pub image: String,
 }
 
+/// One textured triangle: world vertices and texture coordinates (0..1, v down) in keyframe `kf`'s image.
+#[derive(Clone)]
+pub struct TexTri {
+    pub kf: usize,
+    pub v: [V3; 3],
+    pub uv: [[f32; 2]; 3],
+}
+
 pub struct Scene {
     pub cam: Camera,
     pub points: Vec<(V3, [u8; 3])>,
     pub kfs: Vec<SceneKf>,
     pub traj: Vec<(u64, f64, V3)>,
+    pub mesh: Vec<TexTri>,
 }
 
 impl Scene {
@@ -51,12 +61,93 @@ impl Scene {
                 std::fs::write(dir.join("images").join(&k.image), jpg)?;
             }
         }
+        self.save_obj(dir)?;
         let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("trajectory.csv"))?);
         writeln!(f, "frame,t,x,y,z")?;
         for (fr, t, c) in &self.traj {
             writeln!(f, "{fr},{t:.3},{:.5},{:.5},{:.5}", c.x, c.y, c.z)?;
         }
         Ok(())
+    }
+
+    fn save_obj(&self, dir: &Path) -> Result<()> {
+        let mut m = std::io::BufWriter::new(std::fs::File::create(dir.join("mesh.mtl"))?);
+        let mut used: Vec<usize> = self.mesh.iter().map(|t| t.kf).collect();
+        used.sort_unstable();
+        used.dedup();
+        for &k in &used {
+            writeln!(m, "newmtl kf{k}\nKd 1 1 1\nmap_Kd images/{}\n", self.kfs[k].image)?;
+        }
+        let mut f = std::io::BufWriter::new(std::fs::File::create(dir.join("mesh.obj"))?);
+        writeln!(f, "# bumblebee textured mesh\nmtllib mesh.mtl")?;
+        let mut tris: Vec<&TexTri> = self.mesh.iter().collect();
+        tris.sort_by_key(|t| t.kf);
+        let mut cur = usize::MAX;
+        for (n, t) in tris.iter().enumerate() {
+            if t.kf != cur {
+                cur = t.kf;
+                writeln!(f, "usemtl kf{cur}")?;
+            }
+            for i in 0..3 {
+                writeln!(f, "v {:.5} {:.5} {:.5}\nvt {:.5} {:.5}", t.v[i].x, t.v[i].y, t.v[i].z, t.uv[i][0], 1.0 - t.uv[i][1])?;
+            }
+            let b = n * 3 + 1;
+            writeln!(f, "f {b}/{b} {}/{} {}/{}", b + 1, b + 1, b + 2, b + 2)?;
+        }
+        Ok(())
+    }
+
+    fn load_obj(dir: &Path, kfs: &[SceneKf]) -> Vec<TexTri> {
+        let Ok(txt) = std::fs::read_to_string(dir.join("mesh.obj")) else { return Vec::new() };
+        let mtl = std::fs::read_to_string(dir.join("mesh.mtl")).unwrap_or_default();
+        // material name -> keyframe index (through the texture file name)
+        let mut mat_kf: HashMap<String, usize> = HashMap::new();
+        let mut name = String::new();
+        for l in mtl.lines() {
+            if let Some(n) = l.strip_prefix("newmtl ") {
+                name = n.trim().to_string();
+            } else if let Some(img) = l.strip_prefix("map_Kd ") {
+                let file = img.trim().trim_start_matches("images/");
+                if let Some(k) = kfs.iter().position(|k| k.image == file) {
+                    mat_kf.insert(name.clone(), k);
+                }
+            }
+        }
+        let (mut vs, mut vts, mut out) = (Vec::new(), Vec::new(), Vec::new());
+        let mut cur: Option<usize> = None;
+        for l in txt.lines() {
+            let mut it = l.split_whitespace();
+            match it.next() {
+                Some("v") => {
+                    let v: Vec<f64> = it.filter_map(|s| s.parse().ok()).collect();
+                    if v.len() >= 3 {
+                        vs.push(V3::new(v[0], v[1], v[2]));
+                    }
+                }
+                Some("vt") => {
+                    let v: Vec<f32> = it.filter_map(|s| s.parse().ok()).collect();
+                    if v.len() >= 2 {
+                        vts.push([v[0], 1.0 - v[1]]);
+                    }
+                }
+                Some("usemtl") => cur = it.next().and_then(|n| mat_kf.get(n).copied()),
+                Some("f") => {
+                    let idx: Vec<(usize, usize)> = it
+                        .filter_map(|s| {
+                            let mut p = s.split('/');
+                            Some((p.next()?.parse::<usize>().ok()? - 1, p.next()?.parse::<usize>().ok()? - 1))
+                        })
+                        .collect();
+                    if let (Some(k), 3) = (cur, idx.len()) {
+                        if idx.iter().all(|&(a, b)| a < vs.len() && b < vts.len()) {
+                            out.push(TexTri { kf: k, v: [vs[idx[0].0], vs[idx[1].0], vs[idx[2].0]], uv: [vts[idx[0].1], vts[idx[1].1], vts[idx[2].1]] });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     pub fn load(dir: &Path) -> Result<Self> {
@@ -89,7 +180,8 @@ impl Scene {
                 }
             }
         }
-        Ok(Scene { cam, points, kfs, traj })
+        let mesh = Self::load_obj(dir, &kfs);
+        Ok(Scene { cam, points, kfs, traj, mesh })
     }
 
     /// Approximate world "up" direction: keyframe cameras are pitched down by `cam.tilt_deg`
@@ -178,6 +270,62 @@ impl Mapper {
             points.push((p.pos, col.unwrap_or([200, 200, 200])));
         }
         let kfs = map.kfs.iter().map(|k| SceneKf { pose: k.pose, frame: k.frame_id, image: format!("kf_{:06}.jpg", k.frame_id) }).collect();
-        Scene { cam: self.slam.cam, points, kfs, traj: self.traj.clone() }
+        let mesh = self.build_mesh();
+        Scene { cam: self.slam.cam, points, kfs, traj: self.traj.clone(), mesh }
+    }
+
+    /// Textured surface: per keyframe, Delaunay-triangulate the image positions of the map points
+    /// it observes, lift the triangles to 3D and texture them with that keyframe's image.
+    /// Triangles spanning depth discontinuities, too long, or seen too obliquely are dropped.
+    fn build_mesh(&self) -> Vec<TexTri> {
+        let map = &self.slam.map;
+        let cam = &self.slam.cam;
+        let (w, h) = (cam.width as f64, cam.height as f64);
+        let step = map.kfs.len().div_ceil(30).max(1);
+        let mut out = Vec::new();
+        for k in (0..map.kfs.len()).step_by(step) {
+            let kf = &map.kfs[k];
+            if !self.images.contains_key(&kf.frame_id) {
+                continue;
+            }
+            let center = kf.center();
+            let mut uv = Vec::new();
+            let mut xs = Vec::new();
+            let mut depth = Vec::new();
+            for (i, m) in kf.mp.iter().enumerate() {
+                let Some(pid) = m else { continue };
+                let p = &map.mps[*pid as usize];
+                if p.bad || p.obs.len() < 3 {
+                    continue; // points seen only twice are the least reliable
+                }
+                let Some((_, z)) = crate::slam::geometry::project(&kf.pose, &p.pos) else { continue };
+                uv.push(delaunator::Point { x: kf.kps[i].u as f64, y: kf.kps[i].v as f64 });
+                xs.push(p.pos);
+                depth.push(z);
+            }
+            if uv.len() < 3 {
+                continue;
+            }
+            let tri = delaunator::triangulate(&uv);
+            for t in tri.triangles.chunks_exact(3) {
+                let (a, b, c) = (t[0], t[1], t[2]);
+                let e = |i: usize, j: usize| ((uv[i].x - uv[j].x).powi(2) + (uv[i].y - uv[j].y).powi(2)).sqrt();
+                if e(a, b).max(e(b, c)).max(e(c, a)) > 0.12 * w {
+                    continue;
+                }
+                let (dmin, dmax) = (depth[a].min(depth[b]).min(depth[c]), depth[a].max(depth[b]).max(depth[c]));
+                if dmax > dmin * 1.25 {
+                    continue;
+                }
+                let n = (xs[b] - xs[a]).cross(&(xs[c] - xs[a]));
+                let view = (xs[a] + xs[b] + xs[c]) / 3.0 - center;
+                if n.norm() < 1e-12 || (n.normalize().dot(&view.normalize())).abs() < 0.25 {
+                    continue;
+                }
+                let tc = |i: usize| [(uv[i].x / w) as f32, (uv[i].y / h) as f32];
+                out.push(TexTri { kf: k, v: [xs[a], xs[b], xs[c]], uv: [tc(a), tc(b), tc(c)] });
+            }
+        }
+        out
     }
 }

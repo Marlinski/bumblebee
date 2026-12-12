@@ -45,8 +45,12 @@ fn main() {
         render(&world, &cam, &p, yaw, &mut rgb);
         // go through JPEG like the real video path
         let mut jpg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85).encode(&rgb, cam.width, cam.height, image::ExtendedColorType::Rgb8).unwrap();
-        let r = mapper.feed(&jpg, t).unwrap();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, std::env::var("JQ").ok().and_then(|s| s.parse().ok()).unwrap_or(85)).encode(&rgb, cam.width, cam.height, image::ExtendedColorType::Rgb8).unwrap();
+        let r = if std::env::var_os("RAW").is_some() {
+            mapper.slam.process(&bumblebee::slam::features::Gray::from_rgb(&rgb, cam.width as usize, cam.height as usize))
+        } else {
+            mapper.feed(&jpg, t).unwrap()
+        };
         let slam = &mapper.slam;
         times.push(r.ms);
         states[r.state as usize] += 1;
@@ -86,6 +90,14 @@ fn main() {
     println!("keyframes {}, map points {}", slam.map.kfs.len(), slam.map.good_points().count());
     match ate_rmse(&est, &truth) {
         Some((e, a)) => {
+            // map quality: distance of points to the true surfaces, by number of observations
+            for min_obs in [2usize, 3, 4] {
+                let mut d: Vec<f64> = slam.map.good_points().filter(|p| p.obs.len() >= min_obs).map(|p| world.surface_distance(&a.apply(&p.pos))).collect();
+                if d.is_empty() { continue; }
+                d.sort_by(|x, y| x.total_cmp(y));
+                let within = |t: f64| 100.0 * d.iter().filter(|&&x| x < t).count() as f64 / d.len() as f64;
+                println!("points with >= {min_obs} obs: {:6} | median dist to surface {:.3} m | <5cm {:.0}% <15cm {:.0}%", d.len(), d[d.len() / 2], within(0.05), within(0.15));
+            }
             if let Ok(path) = std::env::var("EXPORT") {
                 // world-aligned map + trajectories as JSON for visualization
                 let r = |v: f64| (v * 1000.0).round() / 1000.0;
