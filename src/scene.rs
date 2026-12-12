@@ -34,12 +34,21 @@ pub struct TexTri {
     pub uv: [[f32; 2]; 3],
 }
 
+/// One vertex-coloured triangle (fused surface, e.g. from TSDF fusion: `mesh_color.ply`).
+#[derive(Clone)]
+pub struct ColTri {
+    pub v: [V3; 3],
+    pub c: [[u8; 3]; 3],
+}
+
 pub struct Scene {
     pub cam: Camera,
     pub points: Vec<(V3, [u8; 3])>,
     pub kfs: Vec<SceneKf>,
     pub traj: Vec<(u64, f64, V3)>,
     pub mesh: Vec<TexTri>,
+    /// Fused vertex-coloured surface (`mesh_color.ply`, optional).
+    pub cmesh: Vec<ColTri>,
 }
 
 impl Scene {
@@ -150,6 +159,94 @@ impl Scene {
         out
     }
 
+    /// ASCII or binary little-endian PLY: vertices `x y z red green blue` (float, uchar), faces
+    /// `list uchar int vertex_indices`. Missing or unreadable file = empty.
+    fn load_color_ply(path: &Path) -> Vec<ColTri> {
+        let Ok(data) = std::fs::read(path) else { return Vec::new() };
+        let Some(hend) = data.windows(11).position(|w| w == b"end_header\n") else { return Vec::new() };
+        let header = String::from_utf8_lossy(&data[..hend]);
+        let binary = header.contains("binary_little_endian");
+        let (mut nv, mut nf) = (0usize, 0usize);
+        let mut vprops: Vec<(String, String)> = Vec::new();
+        let mut in_vertex = false;
+        for l in header.lines() {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            match w.as_slice() {
+                ["element", "vertex", n] => { nv = n.parse().unwrap_or(0); in_vertex = true; }
+                ["element", "face", n] => { nf = n.parse().unwrap_or(0); in_vertex = false; }
+                ["property", t, name] if in_vertex => vprops.push((t.to_string(), name.to_string())),
+                _ => {}
+            }
+        }
+        let idx = |n: &str| vprops.iter().position(|p| p.1 == n);
+        let (Some(ix), Some(iy), Some(iz)) = (idx("x"), idx("y"), idx("z")) else { return Vec::new() };
+        let (ir, ig, ib) = (idx("red"), idx("green"), idx("blue"));
+        let size = |t: &str| match t { "uchar" | "char" | "uint8" | "int8" => 1, "short" | "ushort" => 2, "double" => 8, _ => 4 };
+        let mut verts: Vec<(V3, [u8; 3])> = Vec::with_capacity(nv);
+        let mut faces: Vec<[usize; 3]> = Vec::with_capacity(nf);
+        let body = &data[hend + 11..];
+        if binary {
+            let mut o = 0usize;
+            let rd = |o: usize, t: &str| -> f64 {
+                let b = &body[o..];
+                match t {
+                    "uchar" | "uint8" => b[0] as f64,
+                    "double" => f64::from_le_bytes(b[..8].try_into().unwrap()),
+                    "int" | "int32" => i32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+                    "uint" | "uint32" => u32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+                    _ => f32::from_le_bytes(b[..4].try_into().unwrap()) as f64,
+                }
+            };
+            let stride: usize = vprops.iter().map(|p| size(&p.0)).sum();
+            if body.len() < nv * stride {
+                return Vec::new();
+            }
+            for _ in 0..nv {
+                let mut vals = Vec::with_capacity(vprops.len());
+                let mut q = o;
+                for p in &vprops {
+                    vals.push(rd(q, &p.0));
+                    q += size(&p.0);
+                }
+                let c = |i: Option<usize>| i.map(|i| vals[i] as u8).unwrap_or(200);
+                verts.push((V3::new(vals[ix], vals[iy], vals[iz]), [c(ir), c(ig), c(ib)]));
+                o += stride;
+            }
+            for _ in 0..nf {
+                if o + 13 > body.len() || body[o] != 3 {
+                    break;
+                }
+                let g = |k: usize| i32::from_le_bytes(body[o + 1 + 4 * k..o + 5 + 4 * k].try_into().unwrap()) as usize;
+                faces.push([g(0), g(1), g(2)]);
+                o += 13;
+            }
+        } else {
+            let txt = String::from_utf8_lossy(body);
+            let mut lines = txt.lines();
+            for _ in 0..nv {
+                let Some(l) = lines.next() else { break };
+                let v: Vec<f64> = l.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if v.len() < vprops.len() {
+                    continue;
+                }
+                let c = |i: Option<usize>| i.map(|i| v[i] as u8).unwrap_or(200);
+                verts.push((V3::new(v[ix], v[iy], v[iz]), [c(ir), c(ig), c(ib)]));
+            }
+            for _ in 0..nf {
+                let Some(l) = lines.next() else { break };
+                let v: Vec<usize> = l.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+                if v.len() == 4 && v[0] == 3 {
+                    faces.push([v[1], v[2], v[3]]);
+                }
+            }
+        }
+        faces
+            .iter()
+            .filter(|f| f.iter().all(|&i| i < verts.len()))
+            .map(|f| ColTri { v: [verts[f[0]].0, verts[f[1]].0, verts[f[2]].0], c: [verts[f[0]].1, verts[f[1]].1, verts[f[2]].1] })
+            .collect()
+    }
+
     pub fn load(dir: &Path) -> Result<Self> {
         let cam = Camera::load(&dir.join("camera.txt"))?;
         let txt = std::fs::read_to_string(dir.join("points.ply")).with_context(|| format!("no scene in {}", dir.display()))?;
@@ -181,7 +278,8 @@ impl Scene {
             }
         }
         let mesh = Self::load_obj(dir, &kfs);
-        Ok(Scene { cam, points, kfs, traj, mesh })
+        let cmesh = Self::load_color_ply(&dir.join("mesh_color.ply"));
+        Ok(Scene { cam, points, kfs, traj, mesh, cmesh })
     }
 
     /// Approximate world "up" direction: keyframe cameras are pitched down by `cam.tilt_deg`
@@ -274,7 +372,7 @@ impl Mapper {
         }
         let kfs = map.kfs.iter().map(|k| SceneKf { pose: k.pose, frame: k.frame_id, image: format!("kf_{:06}.jpg", k.frame_id) }).collect();
         let mesh = self.build_mesh();
-        Scene { cam: self.slam.cam, points, kfs, traj: self.traj.clone(), mesh }
+        Scene { cam: self.slam.cam, points, kfs, traj: self.traj.clone(), mesh, cmesh: Vec::new() }
     }
 
     /// Textured surface: per keyframe, Delaunay-triangulate the image positions of the map points

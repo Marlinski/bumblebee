@@ -1,7 +1,7 @@
 //! Interactive 3D viewer for a [`Scene`] (CPU software rendering in a minifb window).
 //!
 //! Mouse: left-drag orbit, right-drag pan, wheel zoom.
-//! Keys: arrows orbit, W/S zoom, M textured mesh, C cameras, I keyframe images, T trajectory, P points,
+//! Keys: arrows orbit, W/S zoom, M mesh, F fused (mesh_color.ply) / textured, C cameras, I keyframe images, T trajectory, P points,
 //! N / B jump to the next / previous keyframe camera viewpoint, +/- point size, R reset view, ESC quit. Redraws only when something changes.
 
 use crate::scene::Scene;
@@ -125,6 +125,46 @@ impl Raster {
         }
     }
 
+    /// Gouraud vertex-coloured triangle with z-buffer, dimmed by how much it faces away.
+    fn ctri(&mut self, v: &[V3; 3], col: &[[u8; 3]; 3]) {
+        let (Some(a), Some(b), Some(c)) = (self.project(&v[0]), self.project(&v[1]), self.project(&v[2])) else { return };
+        let area = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0);
+        if area.abs() < 1e-9 {
+            return;
+        }
+        let n = (v[1] - v[0]).cross(&(v[2] - v[0]));
+        let view = (v[0] - self.eye).normalize();
+        let shade = 0.55 + 0.45 * (n.normalize().dot(&view)).abs();
+        let x0 = a.0.min(b.0).min(c.0).floor().max(0.0) as i64;
+        let x1 = a.0.max(b.0).max(c.0).ceil().min(W as f64 - 1.0) as i64;
+        let y0 = a.1.min(b.1).min(c.1).floor().max(0.0) as i64;
+        let y1 = a.1.max(b.1).max(c.1).ceil().min(H as f64 - 1.0) as i64;
+        if x0 > x1 || y0 > y1 || (x1 - x0) * (y1 - y0) > (W * H) as i64 {
+            return;
+        }
+        let cf = |k: usize, i: usize| col[k][i] as f64 * shade;
+        for y in y0..=y1 {
+            let py = y as f64 + 0.5;
+            for x in x0..=x1 {
+                let px = x as f64 + 0.5;
+                let w0 = ((b.0 - px) * (c.1 - py) - (b.1 - py) * (c.0 - px)) / area;
+                let w1 = ((c.0 - px) * (a.1 - py) - (c.1 - py) * (a.0 - px)) / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let z = (w0 * a.2 as f64 + w1 * b.2 as f64 + w2 * c.2 as f64) as f32;
+                let i = y as usize * W + x as usize;
+                if z >= self.z[i] {
+                    continue;
+                }
+                let ch = |i: usize| (w0 * cf(0, i) + w1 * cf(1, i) + w2 * cf(2, i)).clamp(0.0, 255.0) as u8;
+                self.z[i] = z;
+                self.buf[i] = rgb([ch(0), ch(1), ch(2)]);
+            }
+        }
+    }
+
     fn line(&mut self, a: &V3, b: &V3, c: u32) {
         let (Some(pa), Some(pb)) = (self.project(a), self.project(b)) else { return };
         let n = ((pb.0 - pa.0).abs().max((pb.1 - pa.1).abs()) as usize).clamp(1, 4000);
@@ -231,7 +271,9 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             Some(w)
         }
     };
-    let has_mesh = !scene.mesh.is_empty();
+    let has_mesh = !scene.mesh.is_empty() || !scene.cmesh.is_empty();
+    // F: fused surface (mesh_color.ply) or per-keyframe textured surfaces
+    let mut fused = !scene.cmesh.is_empty();
     let (mut show_cams, mut show_imgs, mut show_traj, mut show_pts, mut psize) = (true, !has_mesh, true, !has_mesh, 2i64);
     let mut show_mesh = has_mesh;
     let mut dirty = true;
@@ -284,7 +326,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                 dirty = true;
             }
         }
-        for (k, f) in [(Key::C, 0), (Key::I, 1), (Key::T, 2), (Key::P, 3), (Key::Equal, 4), (Key::NumPadPlus, 4), (Key::Minus, 5), (Key::NumPadMinus, 5), (Key::R, 6), (Key::M, 7), (Key::N, 8), (Key::B, 9)] {
+        for (k, f) in [(Key::C, 0), (Key::I, 1), (Key::T, 2), (Key::P, 3), (Key::Equal, 4), (Key::NumPadPlus, 4), (Key::Minus, 5), (Key::NumPadMinus, 5), (Key::R, 6), (Key::M, 7), (Key::N, 8), (Key::B, 9), (Key::F, 10)] {
             if win.is_key_pressed(k, KeyRepeat::No) {
                 match f {
                     0 => show_cams = !show_cams,
@@ -294,6 +336,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                     4 => psize = (psize + 1).min(8),
                     5 => psize = (psize - 1).max(1),
                     7 => show_mesh = !show_mesh,
+                    10 => fused = !fused && !scene.cmesh.is_empty(),
                     8 | 9 if !scene.kfs.is_empty() => {
                         let n = scene.kfs.len();
                         cur_kf = if f == 8 { (cur_kf + 1) % n } else { (cur_kf + n - 1) % n };
@@ -327,7 +370,11 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                 r.line(&(o + e2 * a - e1 * (gn as f64 * gs)), &(o + e2 * a + e1 * (gn as f64 * gs)), c_grid);
             }
         }
-        if show_mesh {
+        if show_mesh && fused {
+            for t in &scene.cmesh {
+                r.ctri(&t.v, &t.c);
+            }
+        } else if show_mesh {
             for t in &scene.mesh {
                 if let Some(tex) = textures.get(&t.kf) {
                     r.tri(&t.v, &t.uv, tex);
@@ -392,7 +439,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             return Ok(());
         };
         win.set_title(&format!(
-            "{title} | {} pts, {} triangles, {} keyframes | drag: orbit, right-drag: pan, wheel: zoom | M mesh C cams I images T traj P points N/B keyframe view +/- size R reset",
+            "{title} | {} pts, {} triangles, {} keyframes | drag: orbit, right-drag: pan, wheel: zoom | M mesh F fused/textured C cams I images T traj P points N/B keyframe view +/- size R reset",
             pts.len(),
             scene.mesh.len(),
             scene.kfs.len()
