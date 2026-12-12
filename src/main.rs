@@ -141,6 +141,12 @@ enum Cmd {
         path: String,
         #[arg(long, default_value_t = 5)]
         seconds: u64,
+        /// Show the video in a window (until ESC) instead of only counting packets
+        #[arg(long)]
+        view: bool,
+        /// Save the first decoded frame here
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
     },
     /// Open a saved 3D scene in the viewer
     Scene {
@@ -272,7 +278,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
-        Cmd::RtspProbe { port, path, seconds } => rtsp_probe(&conn, port, &path, seconds),
+        Cmd::RtspProbe { port, path, seconds, view, snapshot } => rtsp_probe(&conn, port, &path, seconds, view, snapshot),
         Cmd::Scene { dir, snapshot, kf } => {
             let scene = bumblebee::scene::Scene::load(&dir)?;
             bumblebee::scene_view::run_full(&scene, &dir, "bumblebee scene", snapshot.as_deref(), kf)
@@ -360,7 +366,8 @@ fn map_cmd(conn: &Conn, source: Option<PathBuf>, live: bool, camera: &std::path:
     Ok(())
 }
 
-fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64) -> Result<()> {
+fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64, view: bool, snapshot: Option<PathBuf>) -> Result<()> {
+    use bumblebee::link::Link;
     use bumblebee::rtsp::{Rtsp, Transport};
     let esp = match &conn.esp {
         Some(_) => {
@@ -368,6 +375,8 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64) -> Result<()> {
             esp.wait_ready(Duration::from_secs(25))?;
             esp.set_target(conn.ip.parse().context("bad --ip")?)?;
             std::thread::sleep(Duration::from_millis(700)); // let a status report confirm the target
+            // RTP arrives by UDP on the bridge's port 7070: relay it raw
+            esp.set_ports(bumblebee::protocol::Ports { drone: 7099, local_control: 7060, local_video: 7070, single_socket: false })?;
             esp.set_verbose(false);
             eprintln!("[rtsp] via bridge, drone {}", esp.status().target);
             Some(esp)
@@ -375,6 +384,15 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64) -> Result<()> {
         None => None,
     };
     let url = format!("rtsp://{}:{port}/{path}", conn.ip);
+    let esp_rx = esp.clone();
+    // direct mode: our own UDP socket for RTP
+    let udp = if esp.is_none() {
+        let u = std::net::UdpSocket::bind("0.0.0.0:7070")?;
+        u.set_read_timeout(Some(Duration::from_millis(200)))?;
+        Some(u)
+    } else {
+        None
+    };
     let t = Transport::connect(esp, &conn.ip, port)?;
     eprintln!("[rtsp] TCP connected to {}:{port}", conn.ip);
     let mut r = Rtsp::new(t, &url);
@@ -390,30 +408,68 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64) -> Result<()> {
         Some(c) => format!("{base}/{c}"),
         None => base.clone(),
     };
-    let su = r.request("SETUP", Some(&track), &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")])?;
+    // the drone refuses RTP interleaved in TCP (461): ask for UDP to port 7070 (bridge-relayed)
+    let su = r.request("SETUP", Some(&track), &[("Transport", "RTP/AVP;unicast;client_port=7070-7071")])?;
     eprintln!("[rtsp] SETUP {track} -> {} transport={}", su.status, su.header("Transport").unwrap_or("?"));
+    if su.status != 200 {
+        anyhow::bail!("SETUP refused ({})", su.status);
+    }
     let pl = r.request("PLAY", None, &[("Range", "npt=0.000-")])?;
     eprintln!("[rtsp] PLAY -> {}", pl.status);
+    let mut win = if view { Some(Viewer::new("bumblebee kyufo video").map(|mut v| { v.flip = FLIP.load(Ordering::Relaxed); v })?) } else { None };
+    let mut dec = bumblebee::rtsp::RtpJpeg::default();
     let t0 = Instant::now();
-    let (mut pkts, mut bytes, mut frames) = (0u64, 0u64, 0u64);
-    let mut pts = std::collections::BTreeMap::new();
-    while t0.elapsed() < Duration::from_secs(seconds) {
-        if let Some((ch, p)) = r.next_interleaved(Duration::from_millis(500))? {
-            if ch == 0 && p.len() >= 12 {
-                pkts += 1;
-                bytes += p.len() as u64;
-                *pts.entry(p[1] & 0x7f).or_insert(0u64) += 1;
-                if p[1] & 0x80 != 0 {
-                    frames += 1;
+    let (mut pkts, mut bytes) = (0u64, 0u64);
+    let mut last_ka = Instant::now();
+    let mut last_title = Instant::now();
+    let mut snap = snapshot;
+    loop {
+        if let Some(w) = &win {
+            if !w.is_open() || w.pressed(Key::Escape) {
+                break;
+            }
+        } else if t0.elapsed() > Duration::from_secs(seconds) {
+            break;
+        }
+        let pkt = match (&esp_rx, &udp) {
+            (Some(e), _) => e.recv(Duration::from_millis(100)),
+            (None, Some(u)) => {
+                let mut b = vec![0u8; 2048];
+                u.recv_from(&mut b).ok().map(|(n, _)| { b.truncate(n); b })
+            }
+            _ => None,
+        };
+        if let Some(p) = pkt {
+            pkts += 1;
+            bytes += p.len() as u64;
+            if pkts == 1 {
+                eprintln!("[rtsp] first RTP packet: {:02x?}", &p[..p.len().min(28)]);
+            }
+            if let Some(jpg) = dec.push(&p) {
+                if let Some(path) = snap.take() {
+                    std::fs::write(&path, &jpg)?;
+                    eprintln!("[rtsp] saved {}", path.display());
                 }
-                if pkts == 1 {
-                    eprintln!("[rtsp] first RTP packet: {:02x?}", &p[..p.len().min(32)]);
+                if let Some(w) = win.as_mut() {
+                    w.set_frame(&VideoFrame { frame_id: 0, flags: Default::default(), jpeg: jpg });
                 }
             }
         }
+        if let Some(w) = win.as_mut() {
+            w.update()?;
+            if last_title.elapsed() > Duration::from_secs(1) {
+                let s = t0.elapsed().as_secs_f64();
+                w.win.set_title(&format!("bumblebee kyufo video | {:.1} fps | {:.0} KB/s | broken {}", dec.frames as f64 / s, bytes as f64 / s / 1024.0, dec.broken));
+                last_title = Instant::now();
+            }
+        }
+        if last_ka.elapsed() > Duration::from_secs(20) {
+            let _ = r.request("OPTIONS", None, &[]); // RTSP session keep-alive
+            last_ka = Instant::now();
+        }
     }
     let s = t0.elapsed().as_secs_f64();
-    eprintln!("[rtsp] {pkts} RTP packets, {frames} frames ({:.1} fps), {:.0} KB/s, payload types {:?}", frames as f64 / s, bytes as f64 / s / 1024.0, pts);
+    eprintln!("[rtsp] {pkts} RTP packets, {} frames ({:.1} fps), {} broken, {:.0} KB/s", dec.frames, dec.frames as f64 / s, dec.broken, bytes as f64 / s / 1024.0);
     let _ = r.request("TEARDOWN", None, &[]);
     r.t.close();
     Ok(())
