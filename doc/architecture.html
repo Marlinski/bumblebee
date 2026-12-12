@@ -79,7 +79,7 @@ footer { margin-top: 64px; color: var(--dim); font-size: 13px; }
 <p class="lede">Piloter des drones-jouets WiFi depuis un PC, en Rust, puis reconstruire la pièce en 3D à partir de leur vidéo. Cette page présente l'architecture, couche par couche.</p>
 <nav>
   <a href="#vue">Vue d'ensemble</a><a href="#drones">1 · Drones</a><a href="#bridge">2 · Pont ESP32</a>
-  <a href="#k55">3 · Protocole K55</a><a href="#cli">4 · bumblebee</a><a href="#recon">5 · Reconstruction 3D</a>
+  <a href="#k55">3 · Protocole K55</a><a href="#cli">4 · bumblebee</a><a href="#recon">5 · Reconstruction 3D</a><a href="#offline">5b · Pipeline hors ligne</a>
   <a href="#concepts">Concepts</a><a href="#scene">Format de scène</a><a href="#next">Suite</a>
 </nav>
 
@@ -368,6 +368,91 @@ bumblebee cheat          # l'antisèche illustrée dans le terminal</div>
 </table>
 </div>
 
+<!-- ===================================================================== OFFLINE PIPELINE -->
+<h2 id="offline"><span class="n" style="background:var(--d)">5b</span>Le pipeline hors ligne, étape par étape</h2>
+<p class="sub">Ce qui transforme un vol enregistré en scène complète. Exemple réel : le vol du K55, 98 s, 2 140 images → 167 images utiles → 10 paquets → 1 scène.</p>
+
+<div class="panel">
+<svg viewBox="0 0 1060 250" role="img" aria-label="Quatre étapes : tri des images, paquets, recollement, scène">
+  <g font-size="13">
+    <!-- step 1 -->
+    <rect x="10" y="20" width="235" height="210" rx="14" fill="var(--soft-a)" stroke="var(--a)"/>
+    <circle cx="38" cy="48" r="15" fill="var(--a)"/><text x="38" y="53" text-anchor="middle" style="fill:#fff" font-weight="700">1</text>
+    <text x="62" y="53" font-weight="700">Fenêtres de ½ s</text>
+    <g>
+      <rect x="28" y="78" width="200" height="30" rx="6" fill="var(--panel)" stroke="var(--line)"/>
+      <g fill="var(--line)"><rect x="34" y="84" width="12" height="18" rx="2"/><rect x="50" y="84" width="12" height="18" rx="2"/><rect x="66" y="84" width="12" height="18" rx="2"/><rect x="82" y="84" width="12" height="18" rx="2"/><rect x="98" y="84" width="12" height="18" rx="2"/></g>
+      <rect x="114" y="84" width="12" height="18" rx="2" fill="var(--a)"/>
+      <g fill="var(--line)"><rect x="130" y="84" width="12" height="18" rx="2"/><rect x="146" y="84" width="12" height="18" rx="2"/><rect x="162" y="84" width="12" height="18" rx="2"/><rect x="178" y="84" width="12" height="18" rx="2"/><rect x="194" y="84" width="12" height="18" rx="2"/><rect x="210" y="84" width="12" height="18" rx="2"/></g>
+    </g>
+    <text x="28" y="132" class="dim" font-size="12">~11 images par fenêtre (22 i/s)</text>
+    <text x="28" y="152" class="dim" font-size="12">on garde la plus nette ▮</text>
+    <text x="28" y="182" font-size="12" font-weight="600">→ 2 images / seconde</text>
+    <text x="28" y="202" class="dim" font-size="12">couverture régulière, sans trou</text>
+    <!-- step 2 -->
+    <rect x="270" y="20" width="250" height="210" rx="14" fill="var(--panel)" stroke="var(--line)"/>
+    <circle cx="298" cy="48" r="15" fill="var(--a)"/><text x="298" y="53" text-anchor="middle" style="fill:#fff" font-weight="700">2</text>
+    <text x="322" y="53" font-weight="700">Netteté (laplacien)</text>
+    <g class="mono" font-size="12" text-anchor="middle"><path d="M296 76 h-4 v48 h4 M380 76 h4 v48 h-4" fill="none" stroke="var(--ink)"/><text x="312" y="90">0</text><text x="338" y="90">-1</text><text x="364" y="90">0</text><text x="312" y="106">-1</text><text x="338" y="106" font-weight="700">4</text><text x="364" y="106">-1</text><text x="312" y="122">0</text><text x="338" y="122">-1</text><text x="364" y="122">0</text></g>
+    <text x="400" y="98" font-size="12" class="dim">répond fort</text><text x="400" y="114" font-size="12" class="dim">aux contours fins</text>
+    <rect x="292" y="140" width="98" height="16" rx="4" fill="var(--c)"/><text x="398" y="153" font-size="12">nette</text>
+    <rect x="292" y="164" width="34" height="16" rx="4" fill="var(--e)"/><text x="334" y="177" font-size="12">floue</text>
+    <text x="292" y="200" font-size="12" font-weight="600">puis on écarte les 15 %</text><text x="292" y="216" font-size="12" font-weight="600">les moins nettes</text>
+    <!-- step 3 -->
+    <rect x="545" y="20" width="250" height="210" rx="14" fill="var(--soft-d)" stroke="var(--d)"/>
+    <circle cx="573" cy="48" r="15" fill="var(--d)"/><text x="573" y="53" text-anchor="middle" style="fill:#fff" font-weight="700">3</text>
+    <text x="597" y="53" font-weight="700">Paquets de 24, chevauchement 8</text>
+    <rect x="565" y="76" width="100" height="22" rx="5" fill="var(--d)" opacity="0.9"/><text x="615" y="92" text-anchor="middle" style="fill:#fff" font-size="11">0-23</text>
+    <rect x="630" y="106" width="100" height="22" rx="5" fill="var(--d)" opacity="0.7"/><text x="680" y="122" text-anchor="middle" style="fill:#fff" font-size="11">16-39</text>
+    <rect x="695" y="136" width="90" height="22" rx="5" fill="var(--d)" opacity="0.5"/><text x="740" y="152" text-anchor="middle" style="fill:#fff" font-size="11">32-55 …</text>
+    <rect x="628" y="72" width="39" height="60" rx="4" fill="none" stroke="var(--a)" stroke-width="2" stroke-dasharray="4 3"/>
+    <text x="565" y="182" class="dim" font-size="12">8 images communes = la « colle »</text>
+    <text x="565" y="202" class="dim" font-size="12">24 images ≈ 80 s sur le GPU du Mac M2</text>
+    <!-- step 4 -->
+    <rect x="820" y="20" width="230" height="210" rx="14" fill="var(--soft-c)" stroke="var(--c)"/>
+    <circle cx="848" cy="48" r="15" fill="var(--c)"/><text x="848" y="53" text-anchor="middle" style="fill:#fff" font-weight="700">4</text>
+    <text x="872" y="53" font-weight="700">Recollement Sim(3)</text>
+    <text x="840" y="86" font-size="12">même pixel d'une image commune</text>
+    <text x="840" y="104" font-size="12">= 1 point 3D dans chaque paquet</text>
+    <text x="840" y="132" class="mono" font-size="12">B ≈ s·R·A + t</text>
+    <text x="840" y="152" class="dim" font-size="12">échelle, rotation, translation</text>
+    <text x="840" y="170" class="dim" font-size="12">60 000 paires, pondérées par la</text>
+    <text x="840" y="188" class="dim" font-size="12">confiance, rejet des aberrants</text>
+    <text x="840" y="214" font-size="12" font-weight="600">→ tout le vol dans 1 repère</text>
+  </g>
+</svg>
+</div>
+
+<div class="grid g2" style="margin-top:14px">
+  <div class="panel">
+    <h3>Ce qui sort de chaque paquet</h3>
+    <div class="grid" style="grid-template-columns:repeat(3,1fr);margin-top:10px;text-align:center;font-size:13px">
+      <div class="card"><div style="font-size:22px">📍</div><b>pose</b><div style="color:var(--dim)">de chaque caméra</div></div>
+      <div class="card"><div style="font-size:22px">🔭</div><b>focale</b><div style="color:var(--dim)">estimée (≈ 700 px)</div></div>
+      <div class="card"><div style="font-size:22px">🌊</div><b>profondeur</b><div style="color:var(--dim)">+ confiance par pixel</div></div>
+    </div>
+    <p style="color:var(--dim);font-size:13px;margin:12px 0 0">Les pixels peu sûrs (confiance sous la médiane) sont écartés. Le maillage est coupé là où la profondeur saute de plus de 6 %, c'est-à-dire aux bords des objets.</p>
+  </div>
+  <div class="panel">
+    <h3>Où ça tourne</h3>
+    <svg viewBox="0 0 480 130">
+      <rect x="0" y="20" width="140" height="80" rx="10" fill="var(--soft-c)" stroke="var(--c)"/><text x="70" y="52" text-anchor="middle" font-weight="600" font-size="13">laptop</text><text x="70" y="72" text-anchor="middle" class="dim" font-size="11">tri · retournement</text><text x="70" y="88" text-anchor="middle" class="dim" font-size="11">viewer</text>
+      <rect x="320" y="20" width="160" height="80" rx="10" fill="var(--soft-d)" stroke="var(--d)"/><text x="400" y="52" text-anchor="middle" font-weight="600" font-size="13">machine GPU</text><text x="400" y="72" text-anchor="middle" class="dim" font-size="11">VGGT · recollement</text><text x="400" y="88" text-anchor="middle" class="dim" font-size="11">reprise par paquet</text>
+      <line x1="140" y1="48" x2="316" y2="48" stroke="var(--dim)" stroke-width="2" marker-end="url(#ar)"/><text x="228" y="40" text-anchor="middle" font-size="11" class="mono">ssh + rsync : images</text>
+      <line x1="320" y1="76" x2="144" y2="76" stroke="var(--dim)" stroke-width="2" marker-end="url(#ar)"/><text x="228" y="96" text-anchor="middle" font-size="11" class="mono">scène</text>
+      <text x="0" y="124" font-size="11" class="dim">caffeinate : pas de veille pendant le calcul · cache : chaque paquet sauvé sur disque</text>
+    </svg>
+  </div>
+</div>
+
+<div class="grid g4" style="margin-top:14px">
+  <div class="card"><div class="k" style="color:var(--a)">2 140 → 167</div><div class="l">images du vol K55 → images retenues</div></div>
+  <div class="card"><div class="k" style="color:var(--d)">10 × 24</div><div class="l">paquets VGGT, 23 min au total sur un Mac M2</div></div>
+  <div class="card"><div class="k" style="color:var(--b)">3–24 %</div><div class="l">erreur de recollement selon le paquet (un raté sur 10)</div></div>
+  <div class="card"><div class="k" style="color:var(--c)">700 k</div><div class="l">points, plus 111 000 triangles texturés dans la scène finale</div></div>
+</div>
+<p style="color:var(--dim);font-size:13px">Limites : les recollements s'enchaînent de proche en proche, sans fermeture de boucle, donc les petites erreurs s'additionnent (murs parfois doublés). La correction prévue est une optimisation globale de tous les paquets.</p>
+
 <!-- ===================================================================== CONCEPTS -->
 <h2 id="concepts"><span class="n" style="background:var(--d)">★</span>Les concepts en un coup d'œil</h2>
 <div class="grid g2">
@@ -427,6 +512,8 @@ bumblebee cheat          # l'antisèche illustrée dans le terminal</div>
 <div class="grid g3">
   <div class="card" style="border-left:4px solid var(--d)"><h3>Scène complète</h3><div class="l">Poses COLMAP sur tout le vol, VGGT par paquets d'images, puis fusion des profondeurs en une seule surface propre.</div></div>
   <div class="card" style="border-left:4px solid var(--d)"><h3>Gaussian splat</h3><div class="l">Brush (Rust) à partir des poses, pour un rendu photoréaliste de la pièce.</div></div>
+  <div class="card" style="border-left:4px solid var(--d)"><h3>Calcul déporté générique</h3><div class="l">Une option <code>--remote user@machine</code> : bumblebee envoie le calcul lourd à n'importe quelle machine avec un GPU, via ssh.</div></div>
+  <div class="card" style="border-left:4px solid var(--d)"><h3>Reconstruction en temps réel</h3><div class="l">Environ 1 à 2 images/s envoyées au GPU, une scène qui se remplit en direct et les zones jamais vues affichées pour aller les filmer.</div></div>
   <div class="card" style="border-left:4px solid var(--c)"><h3>Pilote automatique</h3><div class="l">On construit la carte une fois, puis le drone se relocalise dessus en vol : il décolle, balaie la pièce et revient se poser.</div></div>
   <div class="card" style="border-left:4px solid var(--a)"><h3>Gimbal</h3><div class="l">Imiter la télécommande radio avec un module nRF24 sur un second ESP32.</div></div>
   <div class="card" style="border-left:4px solid var(--b)"><h3>Débit USB</h3><div class="l">USB CDC natif sur l'ESP32-S3, pour dépasser les ~600 Ko/s.</div></div>
