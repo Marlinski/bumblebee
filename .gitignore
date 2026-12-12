@@ -6,7 +6,7 @@ bridge-proto/target
 # third-party / proprietary material from reverse engineering (never commit)
 /apk
 /download
-/decompiled
+/decompiled*
 *.apk
 jadx.log
 

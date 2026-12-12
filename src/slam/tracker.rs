@@ -191,6 +191,9 @@ impl Slam {
         let pairs: Vec<(usize, usize)> = best_for_cur.iter().enumerate().filter_map(|(j, e)| e.map(|(_, i)| (i as usize, j))).collect();
         let age = cur.id - rf.id;
         if pairs.len() < 100 {
+            if std::env::var_os("SLAM_DEBUG").is_some() {
+                eprintln!("  init age {age}: only {} pairs (ref {} kps, cur {})", pairs.len(), rf.kps.len(), cur.kps.len());
+            }
             self.keep_or_reset_ref(rf, cur, pairs.len() < 60 || age > 40);
             return false;
         }
@@ -208,16 +211,26 @@ impl Slam {
         let id = Pose::identity();
         let mut good: Vec<(usize, usize, V3)> = Vec::new();
         let mut parallaxes = Vec::new();
+        let mut dbg_c = [0usize; 3];
         for (k, x) in pts.iter().enumerate() {
             let Some(x) = x else { continue };
             let par = parallax(&id, &t21, x);
             let ok = |t: &Pose, z: &V2| project(t, x).is_some_and(|(p, _)| ((p - z) * f).norm() < 4.0);
+            if std::env::var_os("SLAM_DEBUG").is_some() {
+                dbg_c[0] += 1;
+                if par <= 1.0f64.to_radians() { dbg_c[1] += 1; }
+                if !ok(&id, &p1[k]) || !ok(&t21, &p2[k]) { dbg_c[2] += 1; }
+            }
             if par > 1.0f64.to_radians() && ok(&id, &p1[k]) && ok(&t21, &p2[k]) {
                 good.push((pairs[k].0, pairs[k].1, *x));
                 parallaxes.push(par);
             }
         }
         parallaxes.sort_by(|a, b| a.total_cmp(b));
+        if std::env::var_os("SLAM_DEBUG").is_some() {
+            let med = parallaxes.get(parallaxes.len() / 2).copied().unwrap_or(0.0).to_degrees();
+            eprintln!("  init age {age}: pairs {} ransac-inl {} tri {} lowpar {} reproj {} good {} median parallax {med:.2} deg |t|={:.3}", pairs.len(), mask.iter().filter(|&&b| b).count(), dbg_c[0], dbg_c[1], dbg_c[2], good.len(), t21.translation.vector.norm());
+        }
         if good.len() < 80 || parallaxes[parallaxes.len() / 2] < 1.5f64.to_radians() {
             self.keep_or_reset_ref(rf, cur, age > 40);
             return false;
