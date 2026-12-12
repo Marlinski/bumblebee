@@ -203,8 +203,18 @@ impl Conn {
 
     /// Open the drone through the selected transport.
     fn drone(&self) -> Result<(Drone, Receiver<VideoFrame>)> {
+        let (d, rx, esp) = self.drone_inner()?;
+        if self.kind == DroneKind::KyufoRtsp {
+            // video needs an RTSP session (TCP) beside the UDP protocol
+            let running = Arc::new(AtomicBool::new(true));
+            std::mem::forget(bumblebee::rtsp::spawn_session(esp, self.ip.clone(), 7070, "webcam".into(), 7070, running));
+        }
+        Ok((d, rx))
+    }
+
+    fn drone_inner(&self) -> Result<(Drone, Receiver<VideoFrame>, Option<Arc<EspLink>>)> {
         match &self.esp {
-            None => Drone::connect(self.kind, &self.ip),
+            None => Drone::connect(self.kind, &self.ip).map(|(d, rx)| (d, rx, None)),
             Some(_) => {
                 if self.ssid.is_none() {
                     eprintln!("[esp] no --ssid given: using the bridge's current WiFi (run `bumblebee --esp PORT esp-scan` to find the drone)");
@@ -218,7 +228,8 @@ impl Conn {
                     esp.set_target(self.ip.parse()?)?;
                 }
                 esp.set_verbose(false);
-                Ok(Drone::with_link(esp, self.kind.new_protocol()))
+                let (d, rx) = Drone::with_link(esp.clone(), self.kind.new_protocol());
+                Ok((d, rx, Some(esp)))
             }
         }
     }
@@ -288,6 +299,7 @@ fn main() -> Result<()> {
             match conn.kind {
                 DroneKind::Rcfpv => sim::run(cfg),
                 DroneKind::Kyufo => sim::run_kyufo(cfg, variant, loss),
+            DroneKind::KyufoRtsp => anyhow::bail!("no fake drone for kyufo-rtsp yet"),
             }
         }
     }
@@ -560,7 +572,8 @@ fn probe(conn: &Conn, seconds: u64, snapshot: Option<PathBuf>) -> Result<()> {
     if first {
         match conn.kind {
             DroneKind::Rcfpv => eprintln!("No video received. Are you connected to the drone's WiFi? Try --ip 192.168.25.1 / 192.168.24.1, or --drone kyufo, and check `ip addr`."),
-            DroneKind::Kyufo => eprintln!("No video received. Are you connected to the drone's WiFi (e.g. FLOW-xxxx)? The drone should be 192.168.169.1 (check `ip addr` / `ip route`); also try --drone rcfpv."),
+            DroneKind::Kyufo => eprintln!("No video received. Are you connected to the drone's WiFi (e.g. FLOW-xxxx)? The drone should be 192.168.169.1 (check `ip addr` / `ip route`); also try --drone rcfpv or --drone kyufo-rtsp."),
+            DroneKind::KyufoRtsp => eprintln!("No video received. The drone should be 192.168.1.1 (FLOW_WIFI-xxxx network); also try --drone kyufo."),
         }
     }
     Ok(())

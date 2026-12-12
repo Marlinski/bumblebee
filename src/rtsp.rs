@@ -294,3 +294,69 @@ mod tests {
         assert!(j.ends_with(&[1, 2, 3, 4, 5, 0xFF, 0xD9]));
     }
 }
+
+/// Keep an RTSP session playing in the background (RTP/UDP to our port `client_port`):
+/// SETUP/PLAY, keep-alive every 5 s, reconnect on failure. Stops when `running` goes false.
+pub fn spawn_session(
+    esp: Option<Arc<EspLink>>,
+    ip: String,
+    port: u16,
+    path: String,
+    client_port: u16,
+    running: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    use std::sync::atomic::Ordering;
+    std::thread::spawn(move || {
+        let url = format!("rtsp://{ip}:{port}/{path}");
+        let mut first = true;
+        while running.load(Ordering::Relaxed) {
+            let res = (|| -> Result<()> {
+                let t = Transport::connect(esp.clone(), &ip, port)?;
+                let mut r = Rtsp::new(t, &url);
+                r.request("OPTIONS", None, &[])?;
+                let d = r.request("DESCRIBE", None, &[("Accept", "application/sdp")])?;
+                let base = d.header("Content-Base").unwrap_or(&url).trim_end_matches('/').to_string();
+                let ctrl = d.body.lines().filter_map(|l| l.strip_prefix("a=control:")).map(|c| c.trim().to_string()).find(|c| c != "*");
+                let track = match ctrl {
+                    Some(c) if c.starts_with("rtsp://") => c,
+                    Some(c) => format!("{base}/{c}"),
+                    None => base,
+                };
+                let tr = format!("RTP/AVP;unicast;client_port={}-{}", client_port, client_port + 1);
+                let su = r.request("SETUP", Some(&track), &[("Transport", &tr)])?;
+                if su.status != 200 {
+                    bail!("SETUP refused ({})", su.status);
+                }
+                let pl = r.request("PLAY", None, &[("Range", "npt=0.000-")])?;
+                if pl.status != 200 {
+                    bail!("PLAY refused ({})", pl.status);
+                }
+                if first {
+                    eprintln!("[rtsp] playing {url}");
+                    first = false;
+                }
+                while running.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if r.buf.len() > 65536 {
+                        r.buf.clear();
+                    }
+                    // keep-alive every 5 s (the server stops ~15 s after PLAY otherwise)
+                    static TICK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if TICK.fetch_add(1, Ordering::Relaxed) % 20 == 19 {
+                        let k = r.request("GET_PARAMETER", None, &[])?;
+                        if k.status != 200 {
+                            r.request("OPTIONS", None, &[])?;
+                        }
+                    }
+                }
+                let _ = r.request("TEARDOWN", None, &[]);
+                r.t.close();
+                Ok(())
+            })();
+            if let Err(e) = res {
+                eprintln!("[rtsp] session error: {e:#}; retrying");
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        }
+    })
+}

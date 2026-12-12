@@ -9,6 +9,7 @@
 
 pub mod jpeg;
 pub mod kyufo;
+pub mod kyufo_rtsp;
 pub mod rcfpv;
 
 // Backwards compatibility: `crate::protocol::X` used to be the RCFPV module.
@@ -101,6 +102,8 @@ pub enum DroneKind {
     Rcfpv,
     /// KY UFO app (cooingdv), Bouffalo BL60x WiFi drones (192.168.169.1, UDP 8800).
     Kyufo,
+    /// KY UFO app, legacy family (e.g. Kavoid K55, `FLOW_WIFI-*`): 192.168.1.1, RTSP video, UDP 7099 control.
+    KyufoRtsp,
 }
 
 impl DroneKind {
@@ -108,24 +111,28 @@ impl DroneKind {
         match self {
             DroneKind::Rcfpv => "rcfpv",
             DroneKind::Kyufo => "kyufo",
+            DroneKind::KyufoRtsp => "kyufo-rtsp",
         }
     }
     pub fn default_ip(self) -> &'static str {
         match self {
             DroneKind::Rcfpv => rcfpv::DEFAULT_DRONE_IP,
             DroneKind::Kyufo => kyufo::DEFAULT_DRONE_IP,
+            DroneKind::KyufoRtsp => kyufo_rtsp::DEFAULT_DRONE_IP,
         }
     }
     pub fn ports(self) -> Ports {
         match self {
             DroneKind::Rcfpv => rcfpv::PORTS,
             DroneKind::Kyufo => kyufo::PORTS,
+            DroneKind::KyufoRtsp => kyufo_rtsp::PORTS,
         }
     }
     pub fn new_protocol(self) -> Box<dyn DroneProtocol> {
         match self {
             DroneKind::Rcfpv => Box::new(rcfpv::RcfpvProtocol::default()),
             DroneKind::Kyufo => Box::new(kyufo::KyufoProtocol::new()),
+            DroneKind::KyufoRtsp => Box::new(kyufo_rtsp::KyufoRtspProtocol::new()),
         }
     }
 }
