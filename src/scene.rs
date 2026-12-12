@@ -188,7 +188,10 @@ impl Scene {
     /// on a roughly level airframe, so average their up vectors.
     pub fn up(&self) -> V3 {
         let t = self.cam.tilt_deg.to_radians();
-        let u_cam = V3::new(0.0, -t.cos(), -t.sin());
+        // up in the (upright) camera frame is (0, -cos t, -sin t); an upside-down mount rotates
+        // raw images 180 degrees about the optical axis: x and y flip, z stays
+        let sgn = if self.cam.upside_down { -1.0 } else { 1.0 };
+        let u_cam = V3::new(0.0, -t.cos() * sgn, -t.sin());
         let s: V3 = self.kfs.iter().map(|k| k.pose.inverse().rotation * u_cam).sum();
         if s.norm() < 1e-9 { V3::new(0.0, -1.0, 0.0) } else { s.normalize() }
     }

@@ -99,7 +99,7 @@ pub fn run(dir: &Path, square_mm: f64, max_views: usize, n_dist: usize, tilt_deg
     if tilts[tilts.len() * 3 / 4] < 20.0 {
         println!("WARNING: views are mostly face-on; focal length is poorly constrained. Record more views with the board tilted 30-50 deg.");
     }
-    let cam = Camera { width: w, height: h, fx: i.fx, fy: i.fy, cx: i.cx, cy: i.cy, k1: i.k[0], k2: i.k[1], k3: i.k[2], tilt_deg };
+    let cam = Camera { width: w, height: h, fx: i.fx, fy: i.fy, cx: i.cx, cy: i.cy, k1: i.k[0], k2: i.k[1], k3: i.k[2], tilt_deg, upside_down: false };
     cam.save(out)?;
     println!("wrote {}", out.display());
     Ok(res)

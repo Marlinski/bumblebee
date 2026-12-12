@@ -17,13 +17,15 @@ pub struct Camera {
     pub k3: f64,
     /// Camera pitched down from the drone's forward axis, degrees.
     pub tilt_deg: f64,
+    /// Camera mounted upside down on the airframe (raw images are rotated 180 degrees).
+    pub upside_down: bool,
 }
 
 impl Camera {
     /// Pinhole from horizontal field of view.
     pub fn from_hfov(width: u32, height: u32, hfov_deg: f64, tilt_deg: f64) -> Self {
         let fx = (width as f64 / 2.0) / (hfov_deg.to_radians() / 2.0).tan();
-        Camera { width, height, fx, fy: fx, cx: width as f64 / 2.0, cy: height as f64 / 2.0, k1: 0.0, k2: 0.0, k3: 0.0, tilt_deg }
+        Camera { width, height, fx, fy: fx, cx: width as f64 / 2.0, cy: height as f64 / 2.0, k1: 0.0, k2: 0.0, k3: 0.0, tilt_deg, upside_down: false }
     }
 
     /// Camera used by the simulator (and as a first guess for the real drone until calibrated).
@@ -77,6 +79,7 @@ impl Camera {
                 "k2" => c.k2 = v,
                 "k3" => c.k3 = v,
                 "tilt_deg" => c.tilt_deg = v,
+                "upside_down" => c.upside_down = v != 0.0,
                 _ => {}
             }
         }
@@ -88,8 +91,8 @@ impl Camera {
         std::fs::write(
             path,
             format!(
-                "width = {}\nheight = {}\nfx = {}\nfy = {}\ncx = {}\ncy = {}\nk1 = {}\nk2 = {}\nk3 = {}\ntilt_deg = {}\n",
-                c.width, c.height, c.fx, c.fy, c.cx, c.cy, c.k1, c.k2, c.k3, c.tilt_deg
+                "width = {}\nheight = {}\nfx = {}\nfy = {}\ncx = {}\ncy = {}\nk1 = {}\nk2 = {}\nk3 = {}\ntilt_deg = {}\nupside_down = {}\n",
+                c.width, c.height, c.fx, c.fy, c.cx, c.cy, c.k1, c.k2, c.k3, c.tilt_deg, c.upside_down as u8
             ),
         )?;
         Ok(())

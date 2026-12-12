@@ -28,7 +28,7 @@ pub struct KyufoRtspProtocol {
     prev_cmds: Commands,
     suppressed: Option<bool>,
     toggle_ok: bool,
-    logged_reply: bool,
+    last_reply: Vec<u8>,
 }
 
 impl KyufoRtspProtocol {
@@ -45,7 +45,7 @@ impl KyufoRtspProtocol {
             prev_cmds: Commands::default(),
             suppressed: None,
             toggle_ok: true,
-            logged_reply: false,
+            last_reply: Vec::new(),
         }
     }
 }
@@ -92,8 +92,9 @@ impl DroneProtocol for KyufoRtspProtocol {
         if let Some(&code) = pkt.first() {
             self.telemetry.device_code = Some(code);
         }
-        if !self.logged_reply {
-            self.logged_reply = true;
+        // log every change (physical remote buttons, camera state... show up here)
+        if pkt != self.last_reply.as_slice() {
+            self.last_reply = pkt.to_vec();
             return vec![Event::Log(format!("[kyufo-rtsp] drone reply {:02x?} (device code {})", pkt, pkt.first().copied().unwrap_or(0)))];
         }
         Vec::new()
