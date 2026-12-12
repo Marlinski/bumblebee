@@ -197,6 +197,13 @@ impl EspLink {
         }
     }
 
+    /// One datagram from the bridge's local port 7060 to the drone (target:drone port).
+    pub fn send_ctrl_port(&self, data: &[u8]) -> Result<()> {
+        let mut m = vec![H2D_SEND_CTRL_PORT];
+        m.extend_from_slice(data);
+        self.send(&m)
+    }
+
     pub fn tcp_close(&self) -> Result<()> {
         self.send(&[H2D_TCP_CLOSE])
     }

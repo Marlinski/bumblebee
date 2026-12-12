@@ -410,12 +410,29 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64, view: bool, snap
     };
     // the drone refuses RTP interleaved in TCP (461): ask for UDP to port 7070 (bridge-relayed)
     let su = r.request("SETUP", Some(&track), &[("Transport", "RTP/AVP;unicast;client_port=7070-7071")])?;
-    eprintln!("[rtsp] SETUP {track} -> {} transport={}", su.status, su.header("Transport").unwrap_or("?"));
+    eprintln!("[rtsp] SETUP {track} -> {} transport={} session={}", su.status, su.header("Transport").unwrap_or("?"), su.header("Session").unwrap_or("?"));
     if su.status != 200 {
         anyhow::bail!("SETUP refused ({})", su.status);
     }
     let pl = r.request("PLAY", None, &[("Range", "npt=0.000-")])?;
     eprintln!("[rtsp] PLAY -> {}", pl.status);
+    // legacy control channel: heartbeat 01 01 every second on UDP 7099 (UdpComm), otherwise
+    // the drone stops streaming after a while. Not a flight command.
+    let hb_sock = if esp_rx.is_none() { Some(std::net::UdpSocket::bind("0.0.0.0:0")?) } else { None };
+    let send_hb = |hb_sock: &Option<std::net::UdpSocket>| {
+        match (&esp_rx, hb_sock) {
+            (Some(e), _) => {
+                let _ = e.send_ctrl_port(&[0x01, 0x01]);
+            }
+            (None, Some(u)) => {
+                let _ = u.send_to(&[0x01, 0x01], format!("{}:7099", conn.ip));
+            }
+            _ => {}
+        }
+    };
+    send_hb(&hb_sock);
+    let mut last_hb = Instant::now();
+    let mut replies = 0u32;
     let mut win = if view { Some(Viewer::new("bumblebee kyufo video").map(|mut v| { v.flip = FLIP.load(Ordering::Relaxed); v })?) } else { None };
     let mut dec = bumblebee::rtsp::RtpJpeg::default();
     let t0 = Instant::now();
@@ -431,15 +448,30 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64, view: bool, snap
         } else if t0.elapsed() > Duration::from_secs(seconds) {
             break;
         }
-        let pkt = match (&esp_rx, &udp) {
-            (Some(e), _) => e.recv(Duration::from_millis(100)),
-            (None, Some(u)) => {
-                let mut b = vec![0u8; 2048];
-                u.recv_from(&mut b).ok().map(|(n, _)| { b.truncate(n); b })
+        // drain everything that is waiting (the window refresh paces this loop at ~60 Hz,
+        // the drone sends ~300 packets/s): only the newest complete frame is displayed
+        let mut newest: Option<Vec<u8>> = None;
+        let mut wait = Duration::from_millis(30);
+        for _ in 0..4000 {
+            let pkt = match (&esp_rx, &udp) {
+                (Some(e), _) => e.recv(wait),
+                (None, Some(u)) => {
+                    let _ = u.set_read_timeout(Some(wait));
+                    let mut b = vec![0u8; 2048];
+                    u.recv_from(&mut b).ok().map(|(n, _)| { b.truncate(n); b })
+                }
+                _ => None,
+            };
+            let Some(p) = pkt else { break };
+            wait = Duration::from_millis(1);
+            if p.len() < 16 || p[0] >> 6 != 2 {
+                // reply on the control channel: [device code, camera-reset mode, screen state]
+                replies += 1;
+                if replies <= 3 {
+                    eprintln!("[kyufo-lw] control reply: {:02x?}", &p[..p.len().min(16)]);
+                }
+                continue;
             }
-            _ => None,
-        };
-        if let Some(p) = pkt {
             pkts += 1;
             bytes += p.len() as u64;
             if pkts == 1 {
@@ -450,10 +482,11 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64, view: bool, snap
                     std::fs::write(&path, &jpg)?;
                     eprintln!("[rtsp] saved {}", path.display());
                 }
-                if let Some(w) = win.as_mut() {
-                    w.set_frame(&VideoFrame { frame_id: 0, flags: Default::default(), jpeg: jpg });
-                }
+                newest = Some(jpg);
             }
+        }
+        if let (Some(w), Some(jpg)) = (win.as_mut(), newest) {
+            w.set_frame(&VideoFrame { frame_id: 0, flags: Default::default(), jpeg: jpg });
         }
         if let Some(w) = win.as_mut() {
             w.update()?;
@@ -463,8 +496,22 @@ fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64, view: bool, snap
                 last_title = Instant::now();
             }
         }
-        if last_ka.elapsed() > Duration::from_secs(20) {
-            let _ = r.request("OPTIONS", None, &[]); // RTSP session keep-alive
+        if last_hb.elapsed() > Duration::from_secs(1) {
+            if t0.elapsed().as_secs() % 2 == 0 {
+                let es = esp_rx.as_ref().map(|e| { let st = e.status(); format!(" | bridge udp_rx {} usb_dropped {}", st.udp_rx, st.usb_dropped) }).unwrap_or_default();
+                eprintln!("[stats] t={:.0}s pkts {pkts} frames {} broken {} replies {replies}{es}", t0.elapsed().as_secs_f64(), dec.frames, dec.broken);
+            }
+            send_hb(&hb_sock);
+            last_hb = Instant::now();
+        }
+        if last_ka.elapsed() > Duration::from_secs(5) {
+            // RTSP session keep-alive: this server drops the stream ~15 s after PLAY otherwise
+            match r.request("GET_PARAMETER", None, &[]) {
+                Ok(resp) if resp.status == 200 => {}
+                _ => {
+                    let _ = r.request("OPTIONS", None, &[]);
+                }
+            }
             last_ka = Instant::now();
         }
     }
