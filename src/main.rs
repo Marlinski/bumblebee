@@ -132,6 +132,16 @@ enum Cmd {
         #[arg(long)]
         no_view: bool,
     },
+    /// Read-only RTSP check (KY UFO legacy family): print the stream description, play a few
+    /// seconds of interleaved RTP and report what arrives. No flight command is sent.
+    RtspProbe {
+        #[arg(long, default_value_t = 7070)]
+        port: u16,
+        #[arg(long, default_value = "webcam")]
+        path: String,
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
+    },
     /// Open a saved 3D scene in the viewer
     Scene {
         dir: PathBuf,
@@ -262,6 +272,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
+        Cmd::RtspProbe { port, path, seconds } => rtsp_probe(&conn, port, &path, seconds),
         Cmd::Scene { dir, snapshot, kf } => {
             let scene = bumblebee::scene::Scene::load(&dir)?;
             bumblebee::scene_view::run_full(&scene, &dir, "bumblebee scene", snapshot.as_deref(), kf)
@@ -346,6 +357,65 @@ fn map_cmd(conn: &Conn, source: Option<PathBuf>, live: bool, camera: &std::path:
     if !no_view {
         bumblebee::scene_view::run(&scene, &out, "bumblebee scene")?;
     }
+    Ok(())
+}
+
+fn rtsp_probe(conn: &Conn, port: u16, path: &str, seconds: u64) -> Result<()> {
+    use bumblebee::rtsp::{Rtsp, Transport};
+    let esp = match &conn.esp {
+        Some(_) => {
+            let esp = conn.open_esp()?;
+            esp.wait_ready(Duration::from_secs(25))?;
+            esp.set_target(conn.ip.parse().context("bad --ip")?)?;
+            std::thread::sleep(Duration::from_millis(700)); // let a status report confirm the target
+            esp.set_verbose(false);
+            eprintln!("[rtsp] via bridge, drone {}", esp.status().target);
+            Some(esp)
+        }
+        None => None,
+    };
+    let url = format!("rtsp://{}:{port}/{path}", conn.ip);
+    let t = Transport::connect(esp, &conn.ip, port)?;
+    eprintln!("[rtsp] TCP connected to {}:{port}", conn.ip);
+    let mut r = Rtsp::new(t, &url);
+    let o = r.request("OPTIONS", None, &[])?;
+    eprintln!("[rtsp] OPTIONS -> {} {}", o.status, o.header("Public").unwrap_or(""));
+    let d = r.request("DESCRIBE", None, &[("Accept", "application/sdp")])?;
+    eprintln!("[rtsp] DESCRIBE -> {}\n{}", d.status, d.body.trim());
+    // first media track control URL
+    let base = d.header("Content-Base").unwrap_or(&url).trim_end_matches('/').to_string();
+    let ctrl = d.body.lines().filter_map(|l| l.strip_prefix("a=control:")).map(|c| c.trim().to_string()).find(|c| c != "*");
+    let track = match ctrl {
+        Some(c) if c.starts_with("rtsp://") => c,
+        Some(c) => format!("{base}/{c}"),
+        None => base.clone(),
+    };
+    let su = r.request("SETUP", Some(&track), &[("Transport", "RTP/AVP/TCP;unicast;interleaved=0-1")])?;
+    eprintln!("[rtsp] SETUP {track} -> {} transport={}", su.status, su.header("Transport").unwrap_or("?"));
+    let pl = r.request("PLAY", None, &[("Range", "npt=0.000-")])?;
+    eprintln!("[rtsp] PLAY -> {}", pl.status);
+    let t0 = Instant::now();
+    let (mut pkts, mut bytes, mut frames) = (0u64, 0u64, 0u64);
+    let mut pts = std::collections::BTreeMap::new();
+    while t0.elapsed() < Duration::from_secs(seconds) {
+        if let Some((ch, p)) = r.next_interleaved(Duration::from_millis(500))? {
+            if ch == 0 && p.len() >= 12 {
+                pkts += 1;
+                bytes += p.len() as u64;
+                *pts.entry(p[1] & 0x7f).or_insert(0u64) += 1;
+                if p[1] & 0x80 != 0 {
+                    frames += 1;
+                }
+                if pkts == 1 {
+                    eprintln!("[rtsp] first RTP packet: {:02x?}", &p[..p.len().min(32)]);
+                }
+            }
+        }
+    }
+    let s = t0.elapsed().as_secs_f64();
+    eprintln!("[rtsp] {pkts} RTP packets, {frames} frames ({:.1} fps), {:.0} KB/s, payload types {:?}", frames as f64 / s, bytes as f64 / s / 1024.0, pts);
+    let _ = r.request("TEARDOWN", None, &[]);
+    r.t.close();
     Ok(())
 }
 

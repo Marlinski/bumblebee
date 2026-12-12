@@ -17,6 +17,7 @@ use core::net::Ipv4Addr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use embassy_executor::Spawner;
 use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
 use embassy_net::{IpEndpoint, Runner, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex as Raw;
@@ -57,6 +58,9 @@ static TO_CTRL_PORT: Channel<Raw, Vec<u8>, 4> = Channel::new();
 static CONNECT_REQ: Signal<Raw, (String, String)> = Signal::new();
 static SCAN_REQ: Signal<Raw, ()> = Signal::new();
 static BENCH_REQ: Signal<Raw, u32> = Signal::new();
+static TCP_OPEN: Signal<Raw, u16> = Signal::new();
+static TCP_CLOSE: Signal<Raw, ()> = Signal::new();
+static TO_TCP: Channel<Raw, Vec<u8>, 8> = Channel::new();
 
 static STATE: AtomicU8 = AtomicU8::new(STATE_IDLE);
 static RSSI: AtomicU8 = AtomicU8::new(0);
@@ -136,7 +140,7 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         iface,
         embassy_net::Config::dhcpv4(Default::default()),
-        mk_static!(StackResources<4>, StackResources::<4>::new()),
+        mk_static!(StackResources<6>, StackResources::<6>::new()),
         seed,
     );
     spawner.spawn(net_task(runner).unwrap());
@@ -144,6 +148,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(ctrl_sock_task(stack).unwrap());
     spawner.spawn(video_sock_task(stack).unwrap());
     spawner.spawn(bench_task().unwrap());
+    spawner.spawn(tcp_task(stack).unwrap());
 
     log("bumblebee bridge up");
     log(&alloc::format!("boot set_config: {:?}", boot_cfg));
@@ -265,6 +270,11 @@ fn handle_host_msg(m: &[u8]) {
         H2D_SET_TARGET if p.len() >= 4 => {
             TARGET_OVERRIDE.store(u32::from_be_bytes([p[0], p[1], p[2], p[3]]), Ordering::Relaxed)
         }
+        H2D_TCP_OPEN if p.len() >= 2 => TCP_OPEN.signal(u16::from_le_bytes([p[0], p[1]])),
+        H2D_TCP_SEND => {
+            let _ = TO_TCP.try_send(p.to_vec());
+        }
+        H2D_TCP_CLOSE => TCP_CLOSE.signal(()),
         H2D_SET_PORTS if p.len() >= 3 => {
             let port = u16::from_le_bytes([p[0], p[1]]);
             DRONE_PORT_CFG.store(if port == 0 { DRONE_PORT } else { port } as u32, Ordering::Relaxed);
@@ -525,5 +535,58 @@ async fn video_sock_task(stack: Stack<'static>) {
                 }
             }
         }
+    }
+}
+
+/// One TCP connection to the drone (e.g. RTSP video), tunnelled over USB. Data from the drone
+/// waits for USB queue space (TCP flow control does the rest), so nothing is lost.
+#[embassy_executor::task]
+async fn tcp_task(stack: Stack<'static>) {
+    let rx = mk_static!([u8; 16384], [0; 16384]);
+    let tx = mk_static!([u8; 4096], [0; 4096]);
+    let mut pending: Option<u16> = None;
+    loop {
+        let port = match pending.take() {
+            Some(p) => p,
+            None => TCP_OPEN.wait().await,
+        };
+        TCP_CLOSE.reset();
+        while TO_TCP.try_receive().is_ok() {}
+        let mut s = TcpSocket::new(stack, &mut rx[..], &mut tx[..]);
+        s.set_timeout(Some(Duration::from_secs(15)));
+        let ep = target();
+        let ep = IpEndpoint::new(ep.addr, port);
+        let ok = matches!(with_timeout(Duration::from_secs(5), s.connect(ep)).await, Ok(Ok(())));
+        emit(alloc::vec![D2H_TCP_STATE, if ok { TCP_CONNECTED } else { TCP_FAILED }]);
+        if !ok {
+            s.abort();
+            continue;
+        }
+        let mut buf = [0u8; 1024];
+        loop {
+            match select3(s.read(&mut buf), TO_TCP.receive(), select(TCP_CLOSE.wait(), TCP_OPEN.wait())).await {
+                Either3::First(Ok(0)) | Either3::First(Err(_)) => break,
+                Either3::First(Ok(n)) => {
+                    let mut m = Vec::with_capacity(n + 1);
+                    m.push(D2H_TCP_DATA);
+                    m.extend_from_slice(&buf[..n]);
+                    USB_TX.send(m).await;
+                }
+                Either3::Second(d) => {
+                    if s.write_all(&d).await.is_err() {
+                        break;
+                    }
+                }
+                Either3::Third(Either::First(())) => break,
+                Either3::Third(Either::Second(p)) => {
+                    pending = Some(p);
+                    break;
+                }
+            }
+        }
+        s.close();
+        let _ = with_timeout(Duration::from_millis(500), s.flush()).await;
+        s.abort();
+        emit(alloc::vec![D2H_TCP_STATE, TCP_CLOSED]);
     }
 }

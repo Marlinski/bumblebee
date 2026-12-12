@@ -4,8 +4,8 @@
 //! Message = `[type][payload...]`. Multi-byte integers are little-endian.
 #![no_std]
 
-/// 1: RCFPV only. 2: adds `H2D_SET_PORTS` (other drone families).
-pub const VERSION: u8 = 2;
+/// 1: RCFPV only. 2: adds `H2D_SET_PORTS` (other drone families). 3: adds the TCP tunnel.
+pub const VERSION: u8 = 3;
 
 // ---- PC -> ESP32 ----
 /// `[ssid_len][ssid][password]` — empty password = open network. Reconnects forever.
@@ -33,6 +33,13 @@ pub const H2D_SET_TARGET: u8 = 0x09;
 /// host before anything else; reset to RCFPV defaults at boot.
 pub const H2D_SET_PORTS: u8 = 0x0A;
 pub const SET_PORTS_RAW_VIDEO: u8 = 0x01;
+/// (v3) `[port u16]`: open one TCP connection to target:port (closes any previous one).
+/// Answered by `D2H_TCP_STATE`.
+pub const H2D_TCP_OPEN: u8 = 0x0B;
+/// (v3) `[data...]`: bytes to write on the TCP connection.
+pub const H2D_TCP_SEND: u8 = 0x0C;
+/// (v3) Close the TCP connection.
+pub const H2D_TCP_CLOSE: u8 = 0x0D;
 
 // ---- ESP32 -> PC ----
 /// `[version]` sent at boot and in reply to PING.
@@ -47,6 +54,13 @@ pub const D2H_SCAN_RESULT: u8 = 0x83;
 pub const D2H_LOG: u8 = 0x84;
 pub const D2H_SCAN_DONE: u8 = 0x85;
 pub const D2H_BENCH: u8 = 0x88;
+/// (v3) `[state]`: TCP_CLOSED / TCP_CONNECTED / TCP_FAILED.
+pub const D2H_TCP_STATE: u8 = 0x89;
+/// (v3) `[data...]`: bytes read from the TCP connection, in order.
+pub const D2H_TCP_DATA: u8 = 0x8A;
+pub const TCP_CLOSED: u8 = 0;
+pub const TCP_CONNECTED: u8 = 1;
+pub const TCP_FAILED: u8 = 2;
 
 pub const STATE_IDLE: u8 = 0;
 pub const STATE_CONNECTING: u8 = 1;

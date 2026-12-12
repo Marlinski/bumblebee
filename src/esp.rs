@@ -64,6 +64,12 @@ enum Event {
     ScanDone,
 }
 
+/// TCP tunnel events (firmware v3+).
+enum TcpEv {
+    State(u8),
+    Data(Vec<u8>),
+}
+
 pub struct EspLink {
     port_name: String,
     /// Last CONTROL message sent + when: the ESP32 repeats the frame by itself, so the PC only
@@ -75,6 +81,7 @@ pub struct EspLink {
     status: Arc<Mutex<EspStatus>>,
     udp_rx: Mutex<Receiver<Vec<u8>>>,
     events: Mutex<Receiver<Event>>,
+    tcp_rx: Mutex<Receiver<TcpEv>>,
     bench_bytes: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
@@ -90,12 +97,13 @@ impl EspLink {
         let status = Arc::new(Mutex::new(EspStatus::default()));
         let (udp_tx, udp_rx) = channel();
         let (ev_tx, ev_rx) = channel();
+        let (tcp_tx, tcp_rx) = channel();
         let bench_bytes = Arc::new(AtomicU64::new(0));
         let running = Arc::new(AtomicBool::new(true));
         let verbose = Arc::new(AtomicBool::new(true));
         {
             let (status, bench_bytes, running, verbose) = (status.clone(), bench_bytes.clone(), running.clone(), verbose.clone());
-            thread::spawn(move || reader(rx_port, status, udp_tx, ev_tx, bench_bytes, running, verbose));
+            thread::spawn(move || reader(rx_port, status, udp_tx, ev_tx, tcp_tx, bench_bytes, running, verbose));
         }
         let link = EspLink {
             port_name: port.to_string(),
@@ -105,6 +113,7 @@ impl EspLink {
             status,
             udp_rx: Mutex::new(udp_rx),
             events: Mutex::new(ev_rx),
+            tcp_rx: Mutex::new(tcp_rx),
             bench_bytes,
             running,
             verbose,
@@ -145,6 +154,51 @@ impl EspLink {
         m.extend_from_slice(ssid.as_bytes());
         m.extend_from_slice(password.as_bytes());
         self.send(&m)
+    }
+
+    /// Open a TCP connection to the drone (target IP) through the bridge (firmware v3+).
+    pub fn tcp_open(&self, port: u16) -> Result<()> {
+        let v = self.status().version.unwrap_or(0);
+        if v < 3 {
+            bail!("TCP needs ESP32 bridge firmware v3+ (found v{v}): rebuild and flash the bridge");
+        }
+        let rx = self.tcp_rx.lock().unwrap();
+        while rx.try_recv().is_ok() {}
+        let mut m = vec![H2D_TCP_OPEN];
+        m.extend_from_slice(&port.to_le_bytes());
+        self.send(&m)?;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(TcpEv::State(TCP_CONNECTED)) => return Ok(()),
+                Ok(TcpEv::State(TCP_FAILED)) => bail!("TCP connect to {}:{port} failed", self.status().target),
+                _ => {}
+            }
+        }
+        bail!("no answer to TCP open")
+    }
+
+    pub fn tcp_write(&self, data: &[u8]) -> Result<()> {
+        for c in data.chunks(1024) {
+            let mut m = Vec::with_capacity(c.len() + 1);
+            m.push(H2D_TCP_SEND);
+            m.extend_from_slice(c);
+            self.send(&m)?;
+        }
+        Ok(())
+    }
+
+    /// Next chunk of TCP data; Ok(None) on timeout, Err when the connection closed.
+    pub fn tcp_read(&self, timeout: Duration) -> Result<Option<Vec<u8>>> {
+        match self.tcp_rx.lock().unwrap().recv_timeout(timeout) {
+            Ok(TcpEv::Data(d)) => Ok(Some(d)),
+            Ok(TcpEv::State(_)) => bail!("TCP connection closed"),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub fn tcp_close(&self) -> Result<()> {
+        self.send(&[H2D_TCP_CLOSE])
     }
 
     pub fn set_target(&self, ip: Ipv4Addr) -> Result<()> {
@@ -277,6 +331,7 @@ fn reader(
     status: Arc<Mutex<EspStatus>>,
     udp_tx: Sender<Vec<u8>>,
     ev_tx: Sender<Event>,
+    tcp_tx: Sender<TcpEv>,
     bench_bytes: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     verbose: Arc<AtomicBool>,
@@ -328,6 +383,12 @@ fn reader(
                         if verbose.load(Ordering::Relaxed) {
                             eprintln!("[esp] {}", String::from_utf8_lossy(p));
                         }
+                    }
+                    D2H_TCP_STATE if !p.is_empty() => {
+                        let _ = tcp_tx.send(TcpEv::State(p[0]));
+                    }
+                    D2H_TCP_DATA => {
+                        let _ = tcp_tx.send(TcpEv::Data(p.to_vec()));
                     }
                     D2H_BENCH => {
                         bench_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
