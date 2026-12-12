@@ -237,6 +237,10 @@ impl Conn {
                     esp.set_target(self.ip.parse().context("bad --ip")?)?;
                 } else if st.target.is_unspecified() {
                     esp.set_target(self.ip.parse()?)?;
+                } else {
+                    // forget an override left by another drone family (e.g. 192.168.1.1 for the
+                    // K55): back to the DHCP gateway, which is the drone
+                    esp.set_target(std::net::Ipv4Addr::UNSPECIFIED)?;
                 }
                 esp.set_verbose(false);
                 let (d, rx) = Drone::with_link(esp.clone(), self.kind.new_protocol());
