@@ -267,7 +267,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             last_mouse = (l || rb).then_some((mx, my));
         }
         if let Some((_, wy)) = win.get_scroll_wheel() {
-            view.dist *= (1.0 - wy as f64 * 0.08).clamp(0.5, 1.5);
+            view.dist *= (1.0 + wy as f64 * 0.08).clamp(0.5, 1.5);
             dirty = true;
         }
         let step = 0.04;
