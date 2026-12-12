@@ -437,6 +437,11 @@ impl FrameAssembler {
         FrameAssembler { slots: Default::default(), drone_base: 0, max_seq: 0, next_deliver: 1, last_slot: 0 }
     }
 
+    /// Highest frame sequence seen.
+    pub fn max_seq(&self) -> u64 {
+        self.max_seq
+    }
+
     /// Slot of the most recent fragment.
     pub fn last_slot(&self) -> usize {
         self.last_slot
@@ -619,6 +624,8 @@ pub struct KyufoProtocol {
     cmd_seq: u32,
     cmd: Option<Vec<u8>>,
     sent_active: bool,
+    oneshot_acks_left: u8,
+    code_sent: bool,
     qpara: [u8; 4],
     qpara_set: bool,
     cam: u8,
@@ -651,6 +658,8 @@ impl Default for KyufoProtocol {
 const QPARA_DEFAULT_GL: [u8; 4] = [25, 50, 35, 75];
 /// `MjpegThread`: `UAV.setQPara(50, 50, 25, 50)` once a 640-wide GL frame is shown.
 const QPARA_640_GL: [u8; 4] = [50, 50, 25, 50];
+/// ACKs that carry a one-byte app command before fly frames take over again.
+const ONESHOT_ACKS: u8 = 3;
 
 impl KyufoProtocol {
     pub fn new() -> Self {
@@ -664,6 +673,8 @@ impl KyufoProtocol {
             cmd_seq: 0,
             cmd: None,
             sent_active: false,
+            oneshot_acks_left: 0,
+            code_sent: false,
             qpara: QPARA_DEFAULT_GL,
             qpara_set: false,
             cam: 0,
@@ -689,12 +700,15 @@ impl KyufoProtocol {
     }
 
     /// `mjpeg_ndk_command_send`: refused until the stream runs.
-    fn send_command(&mut self, data: &[u8]) {
+    fn send_command(&mut self, data: &[u8]) -> bool {
         if !self.streaming {
-            return;
+            return false;
         }
         self.cmd_seq = self.cmd_seq.wrapping_add(1);
         self.cmd = Some(data.to_vec());
+        // one-byte app commands (100/99/101) ride in a few ACKs before a fly frame may replace them
+        self.oneshot_acks_left = if data.len() == 1 { ONESHOT_ACKS } else { 0 };
+        true
     }
 
     fn reset(&mut self) {
@@ -722,11 +736,13 @@ impl KyufoProtocol {
         let current = self.last_frag.filter(|t| now.duration_since(*t) < CURRENT_FRAME_GRACE).map(|_| self.asm.last_slot());
         let entries = self.asm.ack_entries(current);
         for e in &entries {
-            if e.status == ACK_LOST && e.seq > self.last_lost && e.seq < self.asm.next_deliver + 8 {
+            // count frames the drone sent but we never got (not the idle "send next" entry)
+            if e.status == ACK_LOST && e.seq > self.last_lost && e.seq <= self.asm.max_seq() {
                 self.last_lost = e.seq;
                 self.lost_reported += 1;
             }
         }
+        self.oneshot_acks_left = self.oneshot_acks_left.saturating_sub(1);
         let cmd = self.cmd.as_deref().map(|c| (self.cmd_seq, c));
         build_ack(v, &entries, cmd, self.qpara, self.cam)
     }
@@ -799,9 +815,10 @@ impl DroneProtocol for KyufoProtocol {
                 }
                 match decode_mcu(v, p) {
                     McuMsg::DeviceCode(c) => {
-                        if self.telemetry.device_code != Some(c) {
+                        if self.telemetry.device_code != Some(c) || !self.code_sent {
                             self.telemetry.device_code = Some(c);
-                            self.send_command(&[CMD_CODE_RECEIVED]);
+                            // refused before the first fragment: retried on the next message
+                            self.code_sent = self.send_command(&[CMD_CODE_RECEIVED]);
                         }
                         self.photo_down = false;
                     }
@@ -862,9 +879,11 @@ impl DroneProtocol for KyufoProtocol {
             }
             let frame = match self.variant.unwrap_or(Variant::Gl) {
                 Variant::Gl => gl_frame(input.sticks, c, true).to_vec(),
-                Variant::Tc => tc_frame(input.sticks, input.cmds).to_vec(),
+                Variant::Tc => tc_frame(input.sticks, c).to_vec(),
             };
-            self.send_command(&frame);
+            if self.oneshot_acks_left == 0 {
+                self.send_command(&frame);
+            }
         } else if self.was_armed {
             self.was_armed = false;
             self.send_command(&[CMD_CONTROL_OFF]);
@@ -1106,19 +1125,23 @@ mod tests {
         assert_eq!(ack.len(), 1);
         let a = parse_ack(Variant::Gl, &ack[0]).unwrap();
         assert_eq!((a.cmd_seq, a.cmd.as_slice()), (1, &[CMD_VIDEO_ACTIVE][..]));
-        // armed: fly frame replaces it
-        p.control(ControlIn { armed: true, sticks: Sticks::from_offsets(0, 40, 0, 0), ..Default::default() });
-        let a = parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(60))[0]).unwrap();
+        // armed: the fly frame waits until 100 rode in 3 ACKs, then replaces it
+        let fwd = ControlIn { armed: true, sticks: Sticks::from_offsets(0, 40, 0, 0), ..Default::default() };
+        p.control(fwd);
+        assert_eq!(parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(60))[0]).unwrap().cmd_seq, 1);
+        assert_eq!(p.poll(t1 + Duration::from_millis(90)).len(), 1); // 3rd ACK with 100
+        p.control(fwd);
+        let a = parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(120))[0]).unwrap();
         assert_eq!(a.cmd_seq, 2);
         assert_eq!(parse_fly(&a.cmd).unwrap().0.pitch, 0x80 + 40);
         // disarm -> 101
         p.control(ControlIn::default());
-        let a = parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(90))[0]).unwrap();
+        let a = parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(150))[0]).unwrap();
         assert_eq!(a.cmd, vec![CMD_CONTROL_OFF]);
         // device code message -> 99
-        p.on_packet(&build_ctl(1, &[1, 90]), t1 + Duration::from_millis(95));
+        p.on_packet(&build_ctl(1, &[1, 90]), t1 + Duration::from_millis(155));
         assert_eq!(p.status().telemetry.device_code, Some(90));
-        let a = parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(120))[0]).unwrap();
+        let a = parse_ack(Variant::Gl, &p.poll(t1 + Duration::from_millis(180))[0]).unwrap();
         assert_eq!(a.cmd, vec![CMD_CODE_RECEIVED]);
         // 3 s without fragments: back to start requests
         assert_eq!(p.poll(t1 + Duration::from_secs(4)), vec![START.to_vec()]);

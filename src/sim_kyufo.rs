@@ -175,8 +175,13 @@ impl Sim {
                         eprintln!("[sim] EMERGENCY STOP");
                         self.drone.kill();
                     } else if rising & 0x01 != 0 {
-                        if self.drone.flying { self.drone.land() } else { self.drone.takeoff() }
-                        eprintln!("[sim] takeoff/land toggle -> flying={}", self.drone.flying);
+                        if self.drone.flying {
+                            self.drone.land();
+                            eprintln!("[sim] takeoff/land toggle -> LAND");
+                        } else {
+                            self.drone.takeoff();
+                            eprintln!("[sim] takeoff/land toggle -> TAKEOFF");
+                        }
                     }
                 }
                 Variant::Tc => {
@@ -286,8 +291,14 @@ pub fn run_kyufo(cfg: SimConfig, variant: KyufoVariant, loss: f64) -> Result<()>
     let mut was_crashed = false;
     let mut skipped = 0u64;
     loop {
+        // drain everything pending (ACKs arrive every 25 ms, rendering takes a while)
         if let Ok((n, from)) = sim.sock.recv_from(&mut buf) {
             sim.on_packet(&buf[..n], from);
+            sim.sock.set_nonblocking(true)?;
+            while let Ok((n, from)) = sim.sock.recv_from(&mut buf) {
+                sim.on_packet(&buf[..n], from);
+            }
+            sim.sock.set_nonblocking(false)?;
         }
         let now = Instant::now();
         if sim.client.is_some() && now.duration_since(sim.last_heard) > CLIENT_TIMEOUT {

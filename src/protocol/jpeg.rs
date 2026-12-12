@@ -230,20 +230,28 @@ fn encode_block(w: &mut BitWriter, coefs: &[i32; 64], prev_dc: &mut i32, dc: &Hu
 
 fn fdct_quantize(block: &[f32; 64], q: &[u8; 64]) -> [i32; 64] {
     // separable 2-D DCT-II with JPEG normalisation
+    // k[u][x] = C(u)/2 * cos((2x+1) u pi / 16)
+    static K: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
+    let k = K.get_or_init(|| {
+        let mut k = [[0f32; 8]; 8];
+        for (u, row) in k.iter_mut().enumerate() {
+            let c = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
+            for (x, v) in row.iter_mut().enumerate() {
+                *v = c / 2.0 * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+            }
+        }
+        k
+    });
     let mut tmp = [0f32; 64];
-    let c = |u: usize| if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-    let cos = |x: usize, u: usize| (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
     for y in 0..8 {
         for u in 0..8 {
-            let s: f32 = (0..8).map(|x| block[y * 8 + x] * cos(x, u)).sum();
-            tmp[y * 8 + u] = s * c(u) / 2.0;
+            tmp[y * 8 + u] = (0..8).map(|x| block[y * 8 + x] * k[u][x]).sum();
         }
     }
     let mut out = [0i32; 64];
     for u in 0..8 {
         for v in 0..8 {
-            let s: f32 = (0..8).map(|y| tmp[y * 8 + u] * cos(y, v)).sum();
-            let coef = s * c(v) / 2.0;
+            let coef: f32 = (0..8).map(|y| tmp[y * 8 + u] * k[v][y]).sum();
             out[v * 8 + u] = (coef / q[v * 8 + u] as f32).round() as i32;
         }
     }
