@@ -3,6 +3,8 @@
 Source: RCFPVPro 1.0.86 APK (`com.lg.rcfpvpro`, pgyer.com/NyeW), decompiled with jadx.
 Code references point into `decompiled/sources/`.
 
+(For KY UFO / Kavoid K55 drones, `--drone kyufo`, see [PROTOCOL-KYUFO.md](PROTOCOL-KYUFO.md).)
+
 ## Drone families (chosen by the app from the phone's WiFi IP)
 
 | Phone IP     | Drone IP      | App screen           | Protocol                          | Supported here |

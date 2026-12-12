@@ -92,7 +92,6 @@ enum Cmd {
         #[arg(long, default_value_t = 6)]
         seconds: u64,
     },
-    /// Fake drone for testing without hardware (use --ip 127.0.0.2 on both sides).
     /// Calibrate the camera from a recording of the checkerboard (see `calib-pattern`)
     Calibrate {
         /// Recording directory (from `view --record` / `record`)
@@ -116,7 +115,9 @@ enum Cmd {
         #[arg(default_value = "checkerboard.svg")]
         out: PathBuf,
     },
+    /// Fake drone for testing without hardware (use --ip 127.0.0.2 on both sides).
     FakeDrone {
+        /// rcfpv only: optical-flow model (26-byte control frame)
         #[arg(long)]
         opflow: bool,
         /// kyufo only: which native library the fake drone imitates (gl = optical flow, tc)
