@@ -14,3 +14,4 @@ minifb = "0.29.1"
 nalgebra = "0.35.0"
 rayon = "1.12.0"
 serialport = { version = "4.10.1", default-features = false }
+terminal_size = "0.4.4"

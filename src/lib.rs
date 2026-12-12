@@ -1,5 +1,6 @@
 pub mod calib;
 pub mod camera;
+pub mod cheat;
 pub mod drone;
 pub mod esp;
 pub mod link;

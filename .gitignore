@@ -17,6 +17,8 @@ jadx.log
 
 # local tooling
 /.playwright-mcp
-.claude/
+# Claude Code: only the project skills are tracked
+.claude/*
+!.claude/skills/
 xcopter-trim.txt
 bumblebee-trim.txt
