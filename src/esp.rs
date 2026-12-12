@@ -1,6 +1,7 @@
 //! Host side of the ESP32 WiFi bridge (firmware in `bridge-fw/`, wire format in `bridge-proto/`).
 
 use crate::link::Link;
+use crate::protocol::Ports;
 use anyhow::{bail, Context, Result};
 use bridge_proto::*;
 use serialport::SerialPort;
@@ -149,6 +150,27 @@ impl EspLink {
     pub fn set_target(&self, ip: Ipv4Addr) -> Result<()> {
         let mut m = vec![H2D_SET_TARGET];
         m.extend_from_slice(&ip.octets());
+        self.send(&m)
+    }
+
+    /// Select the drone's UDP port / video relay mode (firmware v2+). RCFPV settings are the
+    /// firmware defaults, so older firmware still works for RCFPV.
+    pub fn set_ports(&self, ports: Ports) -> Result<()> {
+        let rcfpv = ports == crate::protocol::rcfpv::PORTS;
+        let version = self.status().version.unwrap_or(0);
+        if version < 2 {
+            if rcfpv {
+                return Ok(());
+            }
+            bail!("this drone needs ESP32 bridge firmware v2+ (found v{version}): rebuild and flash bridge-fw");
+        }
+        if !ports.single_socket && (ports.local_control != 7060 || ports.local_video != 7070) {
+            bail!("the ESP32 bridge only relays local ports 7060/7070");
+        }
+        let flags = if rcfpv { 0 } else { SET_PORTS_RAW_VIDEO };
+        let mut m = vec![H2D_SET_PORTS];
+        m.extend_from_slice(&ports.drone.to_le_bytes());
+        m.push(flags);
         self.send(&m)
     }
 

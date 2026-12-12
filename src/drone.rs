@@ -9,12 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// How long one-shot commands (takeoff, land, stop, calibrate) stay set — same as the app (1 s).
-const PULSE: Duration = Duration::from_millis(1000);
-const FLIP_PULSE: Duration = Duration::from_millis(600);
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DroneInfo {
+    /// Protocol family / variant ("rcfpv", "kyufo", "kyufo-gl", "kyufo-tc").
+    pub variant: &'static str,
     pub got_video: bool,
     pub opflow: bool,
     pub model_code: u8,
@@ -24,6 +22,8 @@ pub struct DroneInfo {
     /// Number of presses of the physical remote's photo button seen in the video stream.
     pub remote_photo_presses: u64,
     pub remote_record_state: bool,
+    /// Non-video data reported by the drone (see [`Telemetry`]).
+    pub telemetry: Telemetry,
 }
 
 #[derive(Default)]
@@ -60,6 +60,7 @@ struct Shared {
 
 pub struct Drone {
     link: Arc<dyn Link>,
+    proto: Arc<Mutex<Box<dyn DroneProtocol>>>,
     shared: Arc<Mutex<Shared>>,
     running: Arc<AtomicBool>,
     /// Control frames are only sent once "armed" (the app starts sending at the first
@@ -70,19 +71,21 @@ pub struct Drone {
 
 impl Drone {
     /// Connect directly over UDP (the PC is on the drone's WiFi).
-    pub fn connect(ip: &str) -> Result<(Self, Receiver<VideoFrame>)> {
-        Ok(Self::with_link(Arc::new(UdpLink::open(ip)?)))
+    pub fn connect(kind: DroneKind, ip: &str) -> Result<(Self, Receiver<VideoFrame>)> {
+        Ok(Self::with_link(Arc::new(UdpLink::open(ip, kind.ports())?), kind.new_protocol()))
     }
 
     /// Start the driver on any transport. Returns the driver and a channel of JPEG frames
     /// (bounded; old frames are dropped if you don't keep up).
-    pub fn with_link(link: Arc<dyn Link>) -> (Self, Receiver<VideoFrame>) {
+    pub fn with_link(link: Arc<dyn Link>, proto: Box<dyn DroneProtocol>) -> (Self, Receiver<VideoFrame>) {
+        let info = DroneInfo { variant: proto.status().variant, ..Default::default() };
+        let proto = Arc::new(Mutex::new(proto));
         let shared = Arc::new(Mutex::new(Shared {
             sticks: Sticks::default(),
             trim: Trim::default(),
             headless: false,
             pulses: Pulses::default(),
-            info: DroneInfo::default(),
+            info,
         }));
         let running = Arc::new(AtomicBool::new(true));
         let armed = Arc::new(AtomicBool::new(false));
@@ -90,14 +93,15 @@ impl Drone {
 
         let mut threads = Vec::new();
         {
-            let (link, shared, running, armed) = (link.clone(), shared.clone(), running.clone(), armed.clone());
-            threads.push(thread::spawn(move || control_loop(link, shared, running, armed)));
+            let (link, proto, shared, running, armed) =
+                (link.clone(), proto.clone(), shared.clone(), running.clone(), armed.clone());
+            threads.push(thread::spawn(move || control_loop(link, proto, shared, running, armed)));
         }
         {
-            let (link, shared, running) = (link.clone(), shared.clone(), running.clone());
-            threads.push(thread::spawn(move || video_loop(link, shared, running, tx)));
+            let (link, proto, shared, running) = (link.clone(), proto.clone(), shared.clone(), running.clone());
+            threads.push(thread::spawn(move || video_loop(link, proto, shared, running, tx)));
         }
-        (Drone { link, shared, running, armed, threads }, rx)
+        (Drone { link, proto, shared, running, armed, threads }, rx)
     }
 
     pub fn link(&self) -> &dyn Link {
@@ -179,7 +183,15 @@ impl Drone {
         self.link.send_video_port(bytes)
     }
     pub fn switch_camera(&self) -> Result<()> {
-        self.send_raw(&CAMERA_SWITCH)
+        let pkt = self.proto.lock().unwrap().camera_switch();
+        match pkt {
+            Some(p) => self.send_raw(&p),
+            None => Ok(()),
+        }
+    }
+
+    pub fn kind(&self) -> DroneKind {
+        self.proto.lock().unwrap().kind()
     }
 
     pub fn shutdown(mut self) {
@@ -187,7 +199,10 @@ impl Drone {
     }
 
     fn stop_threads(&mut self) {
-        let _ = self.send_raw(&VIDEO_STOP);
+        let stop = self.proto.lock().unwrap().video_stop();
+        if let Some(p) = stop {
+            let _ = self.send_raw(&p);
+        }
         self.running.store(false, Ordering::Relaxed);
         for t in self.threads.drain(..) {
             let _ = t.join();
@@ -201,9 +216,16 @@ impl Drop for Drone {
     }
 }
 
-fn control_loop(link: Arc<dyn Link>, shared: Arc<Mutex<Shared>>, running: Arc<AtomicBool>, armed: Arc<AtomicBool>) {
+fn control_loop(
+    link: Arc<dyn Link>,
+    proto: Arc<Mutex<Box<dyn DroneProtocol>>>,
+    shared: Arc<Mutex<Shared>>,
+    running: Arc<AtomicBool>,
+    armed: Arc<AtomicBool>,
+) {
+    let pulses = proto.lock().unwrap().pulses();
     while running.load(Ordering::Relaxed) {
-        let frame = {
+        let input = {
             let mut s = shared.lock().unwrap();
             let now = Instant::now();
             let p = &mut s.pulses;
@@ -217,86 +239,83 @@ fn control_loop(link: Arc<dyn Link>, shared: Arc<Mutex<Shared>>, running: Arc<At
             let flip_active = p.flip.is_some();
             // trims are not applied during a flip (the stick is at its extreme on purpose)
             let c = Commands {
-                takeoff: expire(&mut p.takeoff, PULSE),
-                land: expire(&mut p.land, PULSE),
-                emergency_stop: expire(&mut p.stop, PULSE),
-                calibrate_gyro: expire(&mut p.calibrate, PULSE),
-                flip: expire(&mut p.flip, FLIP_PULSE),
+                takeoff: expire(&mut p.takeoff, pulses.command),
+                land: expire(&mut p.land, pulses.command),
+                emergency_stop: expire(&mut p.stop, pulses.command),
+                calibrate_gyro: expire(&mut p.calibrate, pulses.calibrate),
+                flip: expire(&mut p.flip, pulses.flip),
                 headless: s.headless,
             };
             if flip_active && !c.flip {
                 s.sticks = Sticks::default();
             }
-            let info = s.info;
             let sticks = if c.flip { s.sticks } else { apply_trim(s.sticks, s.trim) };
-            let fast = info.opflow && is_fast_model(info.model_code);
-            // Failsafe = what the ESP32 bridge sends by itself if this program dies.
-            // Standard frame: neutral sticks + LAND. Opflow frame: land is a *toggle*
-            // (it would take off if already landed), so only neutral sticks = hover in
-            // place; after 3 s the bridge stops sending and the drone's own link-loss
-            // behaviour applies.
-            let (frame, failsafe): (Vec<u8>, Vec<u8>) = if info.opflow {
-                let mb = opflow_mode_base(info.model_code);
-                let keep = Commands { headless: c.headless, ..Default::default() };
-                (opflow_frame(sticks, c, mb).to_vec(), opflow_frame(apply_trim(Sticks::default(), s.trim), keep, mb).to_vec())
-            } else {
-                let land = Commands { land: true, headless: c.headless, ..Default::default() };
-                (standard_frame(sticks, c).to_vec(), standard_frame(apply_trim(Sticks::default(), s.trim), land).to_vec())
-            };
-            (frame, failsafe, if fast { 20u8 } else { 40u8 })
+            ControlIn { armed: armed.load(Ordering::Relaxed), sticks, neutral: apply_trim(Sticks::default(), s.trim), cmds: c }
         };
-        let (frame, failsafe, period_ms) = frame;
-        if armed.load(Ordering::Relaxed) {
-            link.send_control(&frame, period_ms, &failsafe);
+        let (out, period) = {
+            let mut p = proto.lock().unwrap();
+            (p.control(input), p.control_period())
+        };
+        if let Some(o) = out {
+            link.send_control(&o.frame, o.period_ms, &o.failsafe);
         }
-        thread::sleep(Duration::from_millis(period_ms as u64));
+        thread::sleep(period);
     }
 }
 
-fn video_loop(link: Arc<dyn Link>, shared: Arc<Mutex<Shared>>, running: Arc<AtomicBool>, tx: SyncSender<VideoFrame>) {
-    let mut asm = VideoAssembler::new();
-    let mut last_frame = Instant::now() - Duration::from_secs(10);
-    let mut last_start = Instant::now() - Duration::from_secs(10);
+fn video_loop(
+    link: Arc<dyn Link>,
+    proto: Arc<Mutex<Box<dyn DroneProtocol>>>,
+    shared: Arc<Mutex<Shared>>,
+    running: Arc<AtomicBool>,
+    tx: SyncSender<VideoFrame>,
+) {
     let mut fps_t0 = Instant::now();
     let mut fps_n = 0u32;
-    let mut prev_photo = false;
     while running.load(Ordering::Relaxed) {
-        // (Re)request the stream until frames flow.
-        if last_frame.elapsed() > Duration::from_secs(1) && last_start.elapsed() > Duration::from_secs(1) {
-            let _ = link.send_video_port(&VIDEO_START);
-            last_start = Instant::now();
+        let (out, timeout) = {
+            let mut p = proto.lock().unwrap();
+            (p.poll(Instant::now()), p.poll_interval())
+        };
+        for d in out {
+            let _ = link.send_video_port(&d);
         }
-        let Some(data) = link.recv(Duration::from_millis(200)) else { continue };
-        let pkt = &data[..];
-        let n = pkt.len();
-        // Replies from the command port start with 5A CC (optical-flow settings readback).
-        if n >= 2 && pkt[0] == 0x5A && pkt[1] == 0xCC {
-            eprintln!("[drone] settings reply: {:02X?}", pkt);
-            continue;
-        }
-        if let Some(frame) = asm.push(pkt) {
-            last_frame = Instant::now();
-            fps_n += 1;
-            {
-                let mut s = shared.lock().unwrap();
-                let i = &mut s.info;
-                i.got_video = true;
-                i.opflow = frame.flags.opflow;
-                i.model_code = frame.flags.model_code;
-                i.frames_ok = asm.frames_ok;
-                i.frames_dropped = asm.frames_dropped;
-                if frame.flags.photo_button && !prev_photo {
-                    i.remote_photo_presses += 1;
-                }
-                i.remote_record_state = frame.flags.record_button;
-                if fps_t0.elapsed() >= Duration::from_secs(1) {
-                    i.fps = fps_n as f32 / fps_t0.elapsed().as_secs_f32();
-                    fps_n = 0;
-                    fps_t0 = Instant::now();
-                }
+        let Some(data) = link.recv(timeout) else { continue };
+        let (events, st) = {
+            let mut p = proto.lock().unwrap();
+            let ev = p.on_packet(&data, Instant::now());
+            (ev, p.status())
+        };
+        let mut frames = Vec::new();
+        for e in events {
+            match e {
+                Event::Frame(f) => frames.push(f),
+                Event::Log(m) => eprintln!("[drone] {m}"),
             }
-            prev_photo = frame.flags.photo_button;
-            match tx.try_send(frame) {
+        }
+        {
+            let mut s = shared.lock().unwrap();
+            let i = &mut s.info;
+            i.variant = st.variant;
+            i.opflow = st.opflow;
+            i.model_code = st.model_code;
+            i.frames_ok = st.frames_ok;
+            i.frames_dropped = st.frames_dropped;
+            i.remote_photo_presses = st.remote_photo_presses;
+            i.remote_record_state = st.remote_record_state;
+            i.telemetry = st.telemetry;
+            if !frames.is_empty() {
+                i.got_video = true;
+                fps_n += frames.len() as u32;
+            }
+            if fps_n > 0 && fps_t0.elapsed() >= Duration::from_secs(1) {
+                i.fps = fps_n as f32 / fps_t0.elapsed().as_secs_f32();
+                fps_n = 0;
+                fps_t0 = Instant::now();
+            }
+        }
+        for f in frames {
+            match tx.try_send(f) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => {}
             }

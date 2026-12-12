@@ -7,6 +7,7 @@ pub mod mission;
 pub mod protocol;
 pub mod recorder;
 pub mod sim;
+pub mod sim_kyufo;
 pub mod sim3d;
 pub mod slam;
 pub mod viewer;

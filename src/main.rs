@@ -8,17 +8,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use bumblebee::drone::{Drone, Trim};
 use bumblebee::esp::EspLink;
-use bumblebee::protocol::{Sticks, VideoFrame, DEFAULT_DRONE_IP};
+use bumblebee::protocol::{DroneKind, Sticks, VideoFrame};
 use bumblebee::recorder::Recorder;
 use bumblebee::viewer::Viewer;
 use bumblebee::{mission, sim};
 
 #[derive(Parser)]
-#[command(about = "Control RCFPVPro WiFi drones (Broadream mini foldable & co.) from a computer")]
+#[command(about = "Control cheap WiFi drones (RCFPVPro / KY UFO apps) from a computer")]
 struct Cli {
-    /// Drone IP (192.168.28.1, 192.168.25.1 or 192.168.24.1 for this protocol family)
-    #[arg(long, global = true, default_value = DEFAULT_DRONE_IP)]
-    ip: String,
+    /// Drone family / app protocol
+    #[arg(long, global = true, value_enum, default_value_t = DroneKind::Rcfpv)]
+    drone: DroneKind,
+    /// Drone IP. Default: 192.168.28.1 for rcfpv (also .25.1 / .24.1), 192.168.169.1 for kyufo
+    #[arg(long, global = true)]
+    ip: Option<String>,
     /// Go through the ESP32 USB bridge on this serial port (e.g. /dev/ttyACM0) instead of the PC's WiFi
     #[arg(long, global = true)]
     esp: Option<String>,
@@ -116,6 +119,12 @@ enum Cmd {
     FakeDrone {
         #[arg(long)]
         opflow: bool,
+        /// kyufo only: which native library the fake drone imitates (gl = optical flow, tc)
+        #[arg(long, value_enum, default_value_t = sim::KyufoVariant::Gl)]
+        variant: sim::KyufoVariant,
+        /// kyufo only: fraction of video fragments the fake drone drops (tests retransmission)
+        #[arg(long, default_value_t = 0.0)]
+        loss: f64,
         #[arg(long, default_value_t = 7)]
         model: u8,
         #[arg(long, default_value_t = 20)]
@@ -130,6 +139,7 @@ enum Cmd {
 }
 
 pub struct Conn {
+    kind: DroneKind,
     ip: String,
     esp: Option<String>,
     ssid: Option<String>,
@@ -150,20 +160,21 @@ impl Conn {
     /// Open the drone through the selected transport.
     fn drone(&self) -> Result<(Drone, Receiver<VideoFrame>)> {
         match &self.esp {
-            None => Drone::connect(&self.ip),
+            None => Drone::connect(self.kind, &self.ip),
             Some(_) => {
                 if self.ssid.is_none() {
                     eprintln!("[esp] no --ssid given: using the bridge's current WiFi (run `bumblebee --esp PORT esp-scan` to find the drone)");
                 }
                 let esp = self.open_esp()?;
                 let st = esp.wait_ready(Duration::from_secs(25))?;
-                if self.ip != DEFAULT_DRONE_IP {
+                esp.set_ports(self.kind.ports())?;
+                if self.ip != self.kind.default_ip() || self.kind != DroneKind::Rcfpv {
                     esp.set_target(self.ip.parse().context("bad --ip")?)?;
                 } else if st.target.is_unspecified() {
-                    esp.set_target(DEFAULT_DRONE_IP.parse()?)?;
+                    esp.set_target(self.ip.parse()?)?;
                 }
                 esp.set_verbose(false);
-                Ok(Drone::with_link(esp))
+                Ok(Drone::with_link(esp, self.kind.new_protocol()))
             }
         }
     }
@@ -172,7 +183,8 @@ impl Conn {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     FLIP.store(cli.flip, Ordering::Relaxed);
-    let conn = Conn { ip: cli.ip, esp: cli.esp, ssid: cli.ssid, password: cli.password };
+    let ip = cli.ip.unwrap_or_else(|| cli.drone.default_ip().to_string());
+    let conn = Conn { kind: cli.drone, ip, esp: cli.esp, ssid: cli.ssid, password: cli.password };
     match cli.cmd {
         Cmd::Probe { seconds, snapshot } => probe(&conn, seconds, snapshot),
         Cmd::Fly { record } => fly(&conn, record),
@@ -221,17 +233,25 @@ fn main() -> Result<()> {
             println!("Print at 100% / actual size (no 'fit to page'), check the 50 mm ruler, keep it flat.");
             Ok(())
         }
-        Cmd::FakeDrone { opflow, model, fps, drift, truth } => {
-            sim::run(sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth })
+        Cmd::FakeDrone { opflow, variant, loss, model, fps, drift, truth } => {
+            let cfg = sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth };
+            match conn.kind {
+                DroneKind::Rcfpv => sim::run(cfg),
+                DroneKind::Kyufo => sim::run_kyufo(cfg, variant, loss),
+            }
         }
     }
 }
 
 fn print_info(d: &Drone) {
     let i = d.info();
+    let tel = match i.telemetry.device_code {
+        Some(c) => format!(" device_code={c} mcu_msgs={}", i.telemetry.mcu_messages),
+        None => String::new(),
+    };
     eprintln!(
-        "video={} fps={:.1} ok={} dropped={} model={} opflow={} remote_photo={} remote_rec={} armed={}",
-        i.got_video, i.fps, i.frames_ok, i.frames_dropped, i.model_code, i.opflow, i.remote_photo_presses, i.remote_record_state, d.is_armed()
+        "[{}] video={} fps={:.1} ok={} dropped={} model={} opflow={} remote_photo={} remote_rec={} armed={}{tel}",
+        i.variant, i.got_video, i.fps, i.frames_ok, i.frames_dropped, i.model_code, i.opflow, i.remote_photo_presses, i.remote_record_state, d.is_armed()
     );
 }
 
@@ -259,7 +279,10 @@ fn probe(conn: &Conn, seconds: u64, snapshot: Option<PathBuf>) -> Result<()> {
         }
     }
     if first {
-        eprintln!("No video received. Are you connected to the drone's WiFi? Try --ip 192.168.25.1 / 192.168.24.1, and check `ip addr`.");
+        match conn.kind {
+            DroneKind::Rcfpv => eprintln!("No video received. Are you connected to the drone's WiFi? Try --ip 192.168.25.1 / 192.168.24.1, or --drone kyufo, and check `ip addr`."),
+            DroneKind::Kyufo => eprintln!("No video received. Are you connected to the drone's WiFi (e.g. FLOW-xxxx)? The drone should be 192.168.169.1 (check `ip addr` / `ip route`); also try --drone rcfpv."),
+        }
     }
     Ok(())
 }
@@ -381,7 +404,10 @@ fn diag(conn: &Conn, seconds: u64) -> Result<()> {
         None => None,
     };
     let (drone, rx) = match &esp {
-        Some(e) => Drone::with_link(e.clone()),
+        Some(e) => {
+            e.set_ports(conn.kind.ports())?;
+            Drone::with_link(e.clone(), conn.kind.new_protocol())
+        }
         None => conn.drone()?,
     };
     let measure = |label: &str| {
