@@ -298,7 +298,7 @@ fn run_core(
     let mut win = match snapshot {
         Some(_) => None,
         None => {
-            let mut w = Window::new(title, W, H, WindowOptions { resize: false, ..Default::default() })?;
+            let mut w = Window::new(title, W, H, WindowOptions { resize: true, scale_mode: minifb::ScaleMode::AspectRatioStretch, ..Default::default() })?;
             w.set_target_fps(60);
             Some(w)
         }

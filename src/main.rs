@@ -457,6 +457,16 @@ fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: St
         *start = Instant::now();
     }
     let mut picker = KeyframePicker::new(kf_fps);
+    // video window next to the 3D view (both on this thread, pumped by the scene viewer's poll)
+    let mut video = if snapshot.is_none() {
+        let mut v = Viewer::new("bumblebee live-map | video")?;
+        v.flip = cam.upside_down != FLIP.load(Ordering::Relaxed);
+        v.win.set_target_fps(0); // the scene window already paces the loop
+        Some(v)
+    } else {
+        None
+    };
+    let mut last_title = Instant::now();
     let mut scene = livemap::empty_scene(cam);
     let (mut next_id, mut sent) = (0u64, 0usize);
     let ended = std::cell::Cell::new(false);
@@ -465,6 +475,9 @@ fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: St
     let mut poll = |scene: &mut bumblebee::scene::Scene| -> bool {
         if !ended.get() {
             let (frames, mut end) = src.poll();
+            if let (Some(v), Some((_, jpeg))) = (video.as_mut(), frames.last()) {
+                v.set_jpeg(jpeg);
+            }
             for (t, jpeg) in frames {
                 if seconds.is_some_and(|s| t - t_first.get_or_insert(t).to_owned() > s) {
                     end = true;
@@ -490,6 +503,19 @@ fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: St
         let mut changed = false;
         while let Ok(m) = worker.rx.try_recv() {
             changed |= map.apply(scene, m);
+        }
+        if let Some(v) = video.as_mut() {
+            if v.is_open() {
+                if last_title.elapsed() > Duration::from_millis(500) {
+                    v.win.set_title(&format!(
+                        "bumblebee live-map | video | {sent} keyframes sent, {} placed | {}",
+                        scene.kfs.len(),
+                        map.last_info
+                    ));
+                    last_title = Instant::now();
+                }
+                let _ = v.update();
+            }
         }
         changed
     };

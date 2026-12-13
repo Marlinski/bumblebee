@@ -286,15 +286,17 @@ pub struct LiveMap {
     pub out: PathBuf,
     pub images: HashMap<u64, Vec<u8>>,
     sent: HashMap<u64, Vec<u8>>,
-    updates: usize,
+    pub updates: usize,
     scaled: bool,
     segment: u64,
+    /// Summary of the last worker update (timing, lag), for status lines.
+    pub last_info: String,
 }
 
 impl LiveMap {
     pub fn new(out: &Path) -> Result<Self> {
         std::fs::create_dir_all(out.join("images"))?;
-        Ok(LiveMap { out: out.to_path_buf(), images: HashMap::new(), sent: HashMap::new(), updates: 0, scaled: false, segment: 0 })
+        Ok(LiveMap { out: out.to_path_buf(), images: HashMap::new(), sent: HashMap::new(), updates: 0, scaled: false, segment: 0, last_info: String::from("waiting for the first result") })
     }
 
     pub fn remember(&mut self, id: u64, jpeg: Vec<u8>) {
@@ -345,6 +347,7 @@ impl LiveMap {
                 }
                 scene.points.extend(points);
                 self.updates += 1;
+                self.last_info = info.clone();
                 eprintln!("[live-map] update {}: {} keyframes, {} points | {info}", self.updates, scene.kfs.len(), scene.points.len());
                 if self.updates % 5 == 0 {
                     self.save(scene);

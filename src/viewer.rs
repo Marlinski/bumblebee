@@ -27,7 +27,12 @@ impl Viewer {
 
     /// Decode a JPEG frame into the window buffer (shown at the next `update`).
     pub fn set_frame(&mut self, f: &VideoFrame) {
-        if let Ok(img) = image::load_from_memory_with_format(&f.jpeg, image::ImageFormat::Jpeg) {
+        self.set_jpeg(&f.jpeg);
+    }
+
+    /// Decode a JPEG image into the window buffer (shown at the next `update`).
+    pub fn set_jpeg(&mut self, jpeg: &[u8]) {
+        if let Ok(img) = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg) {
             let img = img.to_rgb8();
             (self.w, self.h) = (img.width() as usize, img.height() as usize);
             self.buf.resize(self.w * self.h, 0);
