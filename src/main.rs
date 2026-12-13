@@ -307,8 +307,8 @@ fn main() -> Result<()> {
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
         Cmd::RtspProbe { port, path, seconds, view, snapshot } => rtsp_probe(&conn, port, &path, seconds, view, snapshot),
         Cmd::Scene { dir, snapshot, kf } => {
-            let scene = bumblebee::scene::Scene::load(&dir)?;
-            bumblebee::scene_view::run_full(&scene, &dir, "bumblebee scene", snapshot.as_deref(), kf)
+            let mut scene = bumblebee::scene::Scene::load(&dir)?;
+            bumblebee::scene_view::run_full(&mut scene, &dir, "bumblebee scene", snapshot.as_deref(), kf)
         }
         Cmd::FakeDrone { opflow, variant, loss, model, fps, drift, truth } => {
             let cfg = sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth };
@@ -385,11 +385,11 @@ fn map_cmd(conn: &Conn, source: Option<PathBuf>, live: bool, camera: &std::path:
         }
         out.unwrap_or_else(|| src.join("scene"))
     };
-    let scene = mapper.scene();
+    let mut scene = mapper.scene();
     scene.save(&out, &mapper.images)?;
     eprintln!("[map] scene saved to {} ({} points, {} keyframes) — reopen with `bumblebee scene {}`", out.display(), scene.points.len(), scene.kfs.len(), out.display());
     if !no_view {
-        bumblebee::scene_view::run(&scene, &out, "bumblebee scene")?;
+        bumblebee::scene_view::run(&mut scene, &out, "bumblebee scene")?;
     }
     Ok(())
 }

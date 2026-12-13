@@ -181,17 +181,33 @@ fn rgb(c: [u8; 3]) -> u32 {
 }
 
 /// Open the viewer window, or with `snapshot` render the default view to a JPEG and return.
-pub fn run(scene: &Scene, dir: &std::path::Path, title: &str) -> Result<()> {
-    run_opts(scene, dir, title, None)
-}
-
-pub fn run_opts(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Option<&std::path::Path>) -> Result<()> {
-    run_full(scene, dir, title, snapshot, None)
+pub fn run(scene: &mut Scene, dir: &std::path::Path, title: &str) -> Result<()> {
+    run_full(scene, dir, title, None, None)
 }
 
 /// `start_kf`: start from that keyframe's camera viewpoint.
-pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Option<&std::path::Path>, start_kf: Option<usize>) -> Result<()> {
-    // scene extent
+pub fn run_full(scene: &mut Scene, dir: &std::path::Path, title: &str, snapshot: Option<&std::path::Path>, start_kf: Option<usize>) -> Result<()> {
+    run_core(scene, dir, title, snapshot, start_kf, None)
+}
+
+/// Live viewer: `poll` is called every frame and returns true when it changed the scene
+/// (new points, keyframes...). The view follows the scene until the user moves it.
+pub fn run_live(scene: &mut Scene, dir: &std::path::Path, title: &str, poll: &mut dyn FnMut(&mut Scene) -> bool) -> Result<()> {
+    run_core(scene, dir, title, None, None, Some(poll))
+}
+
+/// Values derived from the scene, recomputed when it changes.
+struct Derived {
+    center: V3,
+    extent: f64,
+    pts: Vec<(V3, u32)>,
+    thumbs: Vec<Option<Thumb>>,
+    up: V3,
+    e1: V3,
+    e2: V3,
+}
+
+fn derive(scene: &Scene, dir: &std::path::Path, old_thumbs: Option<Vec<Option<Thumb>>>) -> Derived {
     let n = scene.points.len().max(1) as f64;
     let center: V3 = if scene.points.is_empty() { V3::zeros() } else { scene.points.iter().map(|p| p.0).sum::<V3>() / n };
     let mut d: Vec<f64> = scene.points.iter().map(|p| (p.0 - center).norm()).collect();
@@ -200,12 +216,11 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
     // drop far outliers from the display
     let far = d.get(d.len() * 98 / 100).copied().unwrap_or(f64::INFINITY) * 1.5;
     let pts: Vec<(V3, u32)> = scene.points.iter().filter(|p| (p.0 - center).norm() <= far).map(|p| (p.0, rgb(p.1))).collect();
-
-    // keyframe thumbnails
-    let thumbs: Vec<Option<Thumb>> = scene
-        .kfs
-        .iter()
-        .map(|k| {
+    // keyframe thumbnails, kept from the previous derive (keyframes are only appended)
+    let mut thumbs = old_thumbs.unwrap_or_default();
+    thumbs.truncate(scene.kfs.len());
+    for k in &scene.kfs[thumbs.len()..] {
+        thumbs.push((|| {
             let img = image::open(dir.join("images").join(&k.image)).ok()?.to_rgb8();
             let tw = 64usize;
             let th = (tw as u32 * img.height() / img.width().max(1)) as usize;
@@ -217,9 +232,49 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                 }
             }
             Some(Thumb { w: tw, h: th, px })
-        })
-        .collect();
+        })());
+    }
+    let up = scene.up();
+    let e1 = {
+        let a = if up.x.abs() < 0.9 { V3::x() } else { V3::y() };
+        (a - up * a.dot(&up)).normalize()
+    };
+    let e2 = up.cross(&e1);
+    Derived { center, extent, pts, thumbs, up, e1, e2 }
+}
 
+fn reset_view(v: &mut View, dv: &Derived) {
+    v.e1 = dv.e1;
+    v.e2 = dv.e2;
+    v.up = dv.up;
+    v.target = dv.center;
+    v.yaw = -1.0;
+    v.pitch = 0.6;
+    v.dist = dv.extent * 3.0;
+}
+
+/// Put the orbit camera at keyframe k's position, looking where it looked.
+fn kf_view(v: &mut View, scene: &Scene, k: usize, extent: f64) {
+    let twc = scene.kfs[k].pose.inverse();
+    let eye = twc.translation.vector;
+    let fwd = twc.rotation * V3::z();
+    let d = extent * 0.05;
+    v.target = eye + fwd * d;
+    v.dist = d;
+    let back = -fwd;
+    v.pitch = back.dot(&v.up).clamp(-1.0, 1.0).asin().clamp(-1.5, 1.5);
+    v.yaw = back.dot(&v.e2).atan2(back.dot(&v.e1));
+}
+
+fn run_core(
+    scene: &mut Scene,
+    dir: &std::path::Path,
+    title: &str,
+    snapshot: Option<&std::path::Path>,
+    start_kf: Option<usize>,
+    mut poll: Option<&mut dyn FnMut(&mut Scene) -> bool>,
+) -> Result<()> {
+    let mut dv = derive(scene, dir, None);
     // full-resolution textures for the mesh
     let mut textures: std::collections::HashMap<usize, Thumb> = std::collections::HashMap::new();
     for t in &scene.mesh {
@@ -232,36 +287,13 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             textures.insert(t.kf, Thumb { w: img.width() as usize, h: img.height() as usize, px });
         }
     }
-    let up = scene.up();
-    let e1 = {
-        let a = if up.x.abs() < 0.9 { V3::x() } else { V3::y() };
-        (a - up * a.dot(&up)).normalize()
-    };
-    let e2 = up.cross(&e1);
-    let reset = |v: &mut View| {
-        v.target = center;
-        v.yaw = -1.0;
-        v.pitch = 0.6;
-        v.dist = extent * 3.0;
-    };
-    let mut view = View { target: center, yaw: 0.0, pitch: 0.0, dist: 1.0, e1, e2, up };
-    reset(&mut view);
-    // put the orbit camera at keyframe k's position, looking where it looked
-    let kf_view = |v: &mut View, k: usize| {
-        let twc = scene.kfs[k].pose.inverse();
-        let eye = twc.translation.vector;
-        let fwd = twc.rotation * V3::z();
-        let d = extent * 0.05;
-        v.target = eye + fwd * d;
-        v.dist = d;
-        let back = -fwd;
-        v.pitch = back.dot(&v.up).clamp(-1.0, 1.0).asin().clamp(-1.5, 1.5);
-        v.yaw = back.dot(&v.e2).atan2(back.dot(&v.e1));
-    };
+    let mut view = View { target: dv.center, yaw: 0.0, pitch: 0.0, dist: 1.0, e1: dv.e1, e2: dv.e2, up: dv.up };
+    reset_view(&mut view, &dv);
     let mut cur_kf = start_kf.unwrap_or(0).min(scene.kfs.len().saturating_sub(1));
     if start_kf.is_some() && !scene.kfs.is_empty() {
-        kf_view(&mut view, cur_kf);
+        kf_view(&mut view, scene, cur_kf, dv.extent);
     }
+    let mut touched = false;
 
     let mut win = match snapshot {
         Some(_) => None,
@@ -281,10 +313,19 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
     let mut r = Raster { buf: vec![0; W * H], z: vec![f32::INFINITY; W * H], f: W as f64 * 0.7, eye: V3::zeros(), right: V3::zeros(), cup: V3::zeros(), fwd: V3::zeros() };
     let bg = 0x10141b;
     let (c_cam, c_traj, c_grid) = (0x6fa2ff, 0xffa733, 0x2a3441);
-    let fr = extent * 0.12; // frustum depth
     let cam = scene.cam;
 
     loop {
+        if let Some(p) = poll.as_mut() {
+            if p(scene) {
+                dv = derive(scene, dir, Some(std::mem::take(&mut dv.thumbs)));
+                if !touched {
+                    reset_view(&mut view, &dv);
+                }
+                dirty = true;
+            }
+        }
+        let fr = dv.extent * 0.12; // frustum depth
         if let Some(win) = win.as_mut() {
         if !win.is_open() || win.is_key_down(Key::Escape) {
             break;
@@ -304,6 +345,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                         view.target += (-right * dx + cup * dy) * s;
                     }
                     dirty = true;
+                    touched = true;
                 }
             }
             last_mouse = (l || rb).then_some((mx, my));
@@ -311,6 +353,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
         if let Some((_, wy)) = win.get_scroll_wheel() {
             view.dist *= (1.0 + wy as f64 * 0.08).clamp(0.5, 1.5);
             dirty = true;
+            touched = true;
         }
         let step = 0.04;
         for (k, f) in [(Key::Left, 0), (Key::Right, 1), (Key::Up, 2), (Key::Down, 3), (Key::W, 4), (Key::S, 5)] {
@@ -340,10 +383,14 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
                     8 | 9 if !scene.kfs.is_empty() => {
                         let n = scene.kfs.len();
                         cur_kf = if f == 8 { (cur_kf + 1) % n } else { (cur_kf + n - 1) % n };
-                        kf_view(&mut view, cur_kf);
+                        kf_view(&mut view, scene, cur_kf, dv.extent);
+                        touched = true;
                     }
                     8 | 9 => {}
-                    _ => reset(&mut view),
+                    _ => {
+                        reset_view(&mut view, &dv);
+                        touched = false;
+                    }
                 }
                 dirty = true;
             }
@@ -360,10 +407,11 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
         r.buf.fill(bg);
         r.z.fill(f32::INFINITY);
         // ground grid under the scene, perpendicular to up
-        let floor = pts.iter().map(|p| p.0.dot(&up)).fold(f64::INFINITY, f64::min);
+        let (up, e1, e2) = (dv.up, dv.e1, dv.e2);
+        let floor = dv.pts.iter().map(|p| p.0.dot(&up)).fold(f64::INFINITY, f64::min);
         if floor.is_finite() {
-            let o = center + up * (floor - center.dot(&up));
-            let (gs, gn) = (extent * 0.5, 8);
+            let o = dv.center + up * (floor - dv.center.dot(&up));
+            let (gs, gn) = (dv.extent * 0.5, 8);
             for i in -gn..=gn {
                 let a = i as f64 * gs;
                 r.line(&(o + e1 * a - e2 * (gn as f64 * gs)), &(o + e1 * a + e2 * (gn as f64 * gs)), c_grid);
@@ -382,7 +430,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             }
         }
         if show_pts {
-            for (p, c) in &pts {
+            for (p, c) in &dv.pts {
                 r.splat(p, psize, *c);
             }
         }
@@ -405,7 +453,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
             };
             let (wf, hf) = (cam.width as f64, cam.height as f64);
             if show_imgs {
-                if let Some(t) = &thumbs[k] {
+                if let Some(Some(t)) = dv.thumbs.get(k) {
                     // texel splats sized to their projected footprint
                     let texel = fr * (wf / cam.fx) / t.w as f64;
                     for y in 0..t.h {
@@ -440,7 +488,7 @@ pub fn run_full(scene: &Scene, dir: &std::path::Path, title: &str, snapshot: Opt
         };
         win.set_title(&format!(
             "{title} | {} pts, {} triangles, {} keyframes | drag: orbit, right-drag: pan, wheel: zoom | M mesh F fused/textured C cams I images T traj P points N/B keyframe view +/- size R reset",
-            pts.len(),
+            dv.pts.len(),
             scene.mesh.len(),
             scene.kfs.len()
         ));
