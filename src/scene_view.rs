@@ -187,13 +187,19 @@ pub fn run(scene: &mut Scene, dir: &std::path::Path, title: &str) -> Result<()> 
 
 /// `start_kf`: start from that keyframe's camera viewpoint.
 pub fn run_full(scene: &mut Scene, dir: &std::path::Path, title: &str, snapshot: Option<&std::path::Path>, start_kf: Option<usize>) -> Result<()> {
-    run_core(scene, dir, title, snapshot, start_kf, None)
+    run_core(scene, dir, title, snapshot, start_kf, None, (0.0, 1.0))
+}
+
+/// Render one JPEG from the default view (or keyframe `start_kf`'s), turned by `yaw` radians
+/// around the vertical axis and with the distance multiplied by `zoom` (turntable videos).
+pub fn snapshot_turned(scene: &mut Scene, dir: &std::path::Path, path: &std::path::Path, start_kf: Option<usize>, yaw: f64, zoom: f64) -> Result<()> {
+    run_core(scene, dir, "bumblebee scene", Some(path), start_kf, None, (yaw, zoom))
 }
 
 /// Live viewer: `poll` is called every frame and returns true when it changed the scene
 /// (new points, keyframes...). The view follows the scene until the user moves it.
 pub fn run_live(scene: &mut Scene, dir: &std::path::Path, title: &str, poll: &mut dyn FnMut(&mut Scene) -> bool) -> Result<()> {
-    run_core(scene, dir, title, None, None, Some(poll))
+    run_core(scene, dir, title, None, None, Some(poll), (0.0, 1.0))
 }
 
 /// Values derived from the scene, recomputed when it changes.
@@ -273,6 +279,7 @@ fn run_core(
     snapshot: Option<&std::path::Path>,
     start_kf: Option<usize>,
     mut poll: Option<&mut dyn FnMut(&mut Scene) -> bool>,
+    (yaw_add, zoom): (f64, f64),
 ) -> Result<()> {
     let mut dv = derive(scene, dir, None);
     // full-resolution textures for the mesh
@@ -293,6 +300,8 @@ fn run_core(
     if start_kf.is_some() && !scene.kfs.is_empty() {
         kf_view(&mut view, scene, cur_kf, dv.extent);
     }
+    view.yaw += yaw_add;
+    view.dist *= zoom;
     let mut touched = false;
 
     let mut win = match snapshot {

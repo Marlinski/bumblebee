@@ -160,6 +160,10 @@ enum Cmd {
         /// Stop after this many seconds of video
         #[arg(long)]
         seconds: Option<f64>,
+        /// With --snapshot: every 0.5 s write the current video frame and 3D view
+        /// (video_NNNNN.jpg, scene_NNNNN.jpg) to make a side-by-side video
+        #[arg(long)]
+        frames_dir: Option<PathBuf>,
     },
     /// Read-only RTSP check (KY UFO legacy family): print the stream description, play a few
     /// seconds of interleaved RTP and report what arrives. No flight command is sent.
@@ -183,6 +187,12 @@ enum Cmd {
         /// Render the default view to this JPEG instead of opening a window
         #[arg(long)]
         snapshot: Option<PathBuf>,
+        /// With --snapshot: render N frames turning once around the scene (<snapshot>_NNNN.jpg)
+        #[arg(long)]
+        orbit: Option<usize>,
+        /// Camera distance factor for --snapshot / --orbit (< 1 = closer)
+        #[arg(long, default_value_t = 1.0)]
+        zoom: f64,
         /// Start from this keyframe camera's viewpoint
         #[arg(long)]
         kf: Option<usize>,
@@ -334,11 +344,23 @@ fn main() -> Result<()> {
         }
         Cmd::Cheat { width } => Ok(bumblebee::cheat::print(width)?),
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
-        Cmd::LiveMap { source, remote, remote_dir, kf_fps, speed, camera, out, snapshot, seconds } => live_map(&conn, source, remote, remote_dir, kf_fps, speed, &camera, out, snapshot, seconds),
+        Cmd::LiveMap { source, remote, remote_dir, kf_fps, speed, camera, out, snapshot, seconds, frames_dir } => live_map(&conn, source, remote, remote_dir, kf_fps, speed, &camera, out, snapshot, seconds, frames_dir),
         Cmd::RtspProbe { port, path, seconds, view, snapshot } => rtsp_probe(&conn, port, &path, seconds, view, snapshot),
-        Cmd::Scene { dir, snapshot, kf } => {
+        Cmd::Scene { dir, snapshot, kf, orbit, zoom } => {
             let mut scene = bumblebee::scene::Scene::load(&dir)?;
-            bumblebee::scene_view::run_full(&mut scene, &dir, "bumblebee scene", snapshot.as_deref(), kf)
+            match (orbit, &snapshot) {
+                (Some(n), Some(snap)) => {
+                    let stem = snap.with_extension("");
+                    for i in 0..n {
+                        let p = PathBuf::from(format!("{}_{i:04}.jpg", stem.display()));
+                        let yaw = std::f64::consts::TAU * i as f64 / n as f64;
+                        bumblebee::scene_view::snapshot_turned(&mut scene, &dir, &p, kf, yaw, zoom)?;
+                    }
+                    Ok(())
+                }
+                (None, Some(snap)) if zoom != 1.0 => bumblebee::scene_view::snapshot_turned(&mut scene, &dir, snap, kf, 0.0, zoom),
+                _ => bumblebee::scene_view::run_full(&mut scene, &dir, "bumblebee scene", snapshot.as_deref(), kf),
+            }
         }
         Cmd::FakeDrone { opflow, variant, loss, model, fps, drift, truth } => {
             let cfg = sim::SimConfig { ip: conn.ip.clone(), opflow, model_code: model, fps, drift, truth };
@@ -424,7 +446,7 @@ fn map_cmd(conn: &Conn, source: Option<PathBuf>, live: bool, camera: &std::path:
     Ok(())
 }
 
-fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: String, kf_fps: f64, speed: f64, camera: &std::path::Path, out: Option<PathBuf>, snapshot: Option<PathBuf>, seconds: Option<f64>) -> Result<()> {
+fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: String, kf_fps: f64, speed: f64, camera: &std::path::Path, out: Option<PathBuf>, snapshot: Option<PathBuf>, seconds: Option<f64>, frames_dir: Option<PathBuf>) -> Result<()> {
     use bumblebee::livemap::{self, KeyframePicker, LiveMap, Remote, Source, Worker};
     let cam = bumblebee::camera::Camera::load(camera)?;
     let out = out.unwrap_or_else(|| PathBuf::from(format!("captures/livemap_{}", unix_ts())));
@@ -472,11 +494,15 @@ fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: St
     let ended = std::cell::Cell::new(false);
     let mut err: Option<anyhow::Error> = None;
     let mut t_first: Option<f64> = None;
+    let latest = std::cell::RefCell::new(None::<Vec<u8>>);
     let mut poll = |scene: &mut bumblebee::scene::Scene| -> bool {
         if !ended.get() {
             let (frames, mut end) = src.poll();
-            if let (Some(v), Some((_, jpeg))) = (video.as_mut(), frames.last()) {
-                v.set_jpeg(jpeg);
+            if let Some((_, jpeg)) = frames.last() {
+                if let Some(v) = video.as_mut() {
+                    v.set_jpeg(jpeg);
+                }
+                *latest.borrow_mut() = Some(jpeg.clone());
             }
             for (t, jpeg) in frames {
                 if seconds.is_some_and(|s| t - t_first.get_or_insert(t).to_owned() > s) {
@@ -520,8 +546,29 @@ fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: St
         changed
     };
     if snapshot.is_some() {
+        if let Some(d) = &frames_dir {
+            std::fs::create_dir_all(d)?;
+        }
+        let (mut tick, mut n, mut have_scene) = (Instant::now(), 0usize, false);
         while !ended.get() {
-            poll(&mut scene);
+            let changed = poll(&mut scene);
+            if let Some(d) = &frames_dir {
+                if changed && !scene.kfs.is_empty() {
+                    bumblebee::scene_view::run_full(&mut scene, &out, "", Some(&d.join("scene_latest.jpg")), None)?;
+                    have_scene = true;
+                }
+                if tick.elapsed() >= Duration::from_millis(500) {
+                    tick += Duration::from_millis(500);
+                    if let Some(j) = latest.borrow().as_ref() {
+                        let j = if cam.upside_down { livemap::rotate180(j).unwrap_or_else(|_| j.clone()) } else { j.clone() };
+                        std::fs::write(d.join(format!("video_{n:05}.jpg")), j)?;
+                        if have_scene {
+                            std::fs::copy(d.join("scene_latest.jpg"), d.join(format!("scene_{n:05}.jpg")))?;
+                        }
+                        n += 1;
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     } else {
