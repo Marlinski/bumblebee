@@ -111,6 +111,7 @@ dependencies = [
  "minifb",
  "nalgebra",
  "rayon",
+ "serde_json",
  "serialport",
  "terminal_size",
 ]

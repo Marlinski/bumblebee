@@ -132,6 +132,35 @@ enum Cmd {
         #[arg(long)]
         no_view: bool,
     },
+    /// Live dense map: keyframes are streamed to VGGT on a remote GPU machine over ssh, the
+    /// returned cameras and points fill the 3D viewer as they arrive. Read-only: no flight command.
+    LiveMap {
+        /// Replay a recording dir (frames.csv + images/) at its real pace instead of the drone
+        source: Option<PathBuf>,
+        /// ssh destination running the worker (user@host or ~/.ssh/config alias)
+        #[arg(long)]
+        remote: String,
+        /// Remote work dir holding venv/, vggt/ and hf/ (VGGT-1B weights)
+        #[arg(long, default_value = "/tmp/bb")]
+        remote_dir: String,
+        /// Keyframes per second sent to VGGT (sharpest frame of each window)
+        #[arg(long, default_value_t = 1.0)]
+        kf_fps: f64,
+        /// Replay speed for a recording
+        #[arg(long, default_value_t = 1.0)]
+        speed: f64,
+        #[arg(long, default_value = "cameras/broadream-foldable.txt")]
+        camera: PathBuf,
+        /// Scene output dir (default: captures/livemap_<time>)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// No window: run until the recording ends, then render the scene to this JPEG
+        #[arg(long)]
+        snapshot: Option<PathBuf>,
+        /// Stop after this many seconds of video
+        #[arg(long)]
+        seconds: Option<f64>,
+    },
     /// Read-only RTSP check (KY UFO legacy family): print the stream description, play a few
     /// seconds of interleaved RTP and report what arrives. No flight command is sent.
     RtspProbe {
@@ -305,6 +334,7 @@ fn main() -> Result<()> {
         }
         Cmd::Cheat { width } => Ok(bumblebee::cheat::print(width)?),
         Cmd::Map { source, live, camera, out, no_view } => map_cmd(&conn, source, live, &camera, out, no_view),
+        Cmd::LiveMap { source, remote, remote_dir, kf_fps, speed, camera, out, snapshot, seconds } => live_map(&conn, source, remote, remote_dir, kf_fps, speed, &camera, out, snapshot, seconds),
         Cmd::RtspProbe { port, path, seconds, view, snapshot } => rtsp_probe(&conn, port, &path, seconds, view, snapshot),
         Cmd::Scene { dir, snapshot, kf } => {
             let mut scene = bumblebee::scene::Scene::load(&dir)?;
@@ -390,6 +420,96 @@ fn map_cmd(conn: &Conn, source: Option<PathBuf>, live: bool, camera: &std::path:
     eprintln!("[map] scene saved to {} ({} points, {} keyframes) — reopen with `bumblebee scene {}`", out.display(), scene.points.len(), scene.kfs.len(), out.display());
     if !no_view {
         bumblebee::scene_view::run(&mut scene, &out, "bumblebee scene")?;
+    }
+    Ok(())
+}
+
+fn live_map(conn: &Conn, source: Option<PathBuf>, remote: String, remote_dir: String, kf_fps: f64, speed: f64, camera: &std::path::Path, out: Option<PathBuf>, snapshot: Option<PathBuf>, seconds: Option<f64>) -> Result<()> {
+    use bumblebee::livemap::{self, KeyframePicker, LiveMap, Remote, Source, Worker};
+    let cam = bumblebee::camera::Camera::load(camera)?;
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("captures/livemap_{}", unix_ts())));
+    let mut map = LiveMap::new(&out)?;
+    // the drone handle must outlive the loop: it keeps the video link alive
+    let mut _drone = None;
+    let mut src = match &source {
+        Some(dir) => Source::recording(dir, speed)?,
+        None => {
+            let (drone, rx) = conn.drone()?;
+            eprintln!("[live-map] video via {} (no flight command is sent)", drone.link().describe());
+            _drone = Some(drone);
+            Source::Live(rx, Instant::now())
+        }
+    };
+    eprintln!("[live-map] starting the VGGT worker on {remote}:{remote_dir} (model load takes ~40 s)");
+    let mut worker = Worker::start(&Remote { host: remote.clone(), dir: remote_dir }, &out.join("worker.log"))?;
+    // wait for the model before streaming, so the first keyframes are not stale
+    loop {
+        match worker.rx.recv_timeout(Duration::from_secs(300)) {
+            Ok(livemap::Msg::Ready(d)) => {
+                eprintln!("[live-map] worker ready on {d} | ESC in the viewer: stop and save");
+                break;
+            }
+            Ok(livemap::Msg::Log(m)) => eprintln!("[live-map] worker: {m}"),
+            _ => anyhow::bail!("the worker did not start, see {}/worker.log", out.display()),
+        }
+    }
+    if let Source::Replay { start, .. } = &mut src {
+        *start = Instant::now();
+    }
+    let mut picker = KeyframePicker::new(kf_fps);
+    let mut scene = livemap::empty_scene(cam);
+    let (mut next_id, mut sent) = (0u64, 0usize);
+    let ended = std::cell::Cell::new(false);
+    let mut err: Option<anyhow::Error> = None;
+    let mut t_first: Option<f64> = None;
+    let mut poll = |scene: &mut bumblebee::scene::Scene| -> bool {
+        if !ended.get() {
+            let (frames, mut end) = src.poll();
+            for (t, jpeg) in frames {
+                if seconds.is_some_and(|s| t - t_first.get_or_insert(t).to_owned() > s) {
+                    end = true;
+                    break;
+                }
+                if let Some((t, kf)) = picker.push(t, &jpeg) {
+                    let kf = if cam.upside_down { livemap::rotate180(&kf).unwrap_or(kf) } else { kf };
+                    if err.is_none() {
+                        if let Err(e) = worker.send_frame(next_id, t, &kf) {
+                            err = Some(e);
+                        }
+                    }
+                    map.remember(next_id, kf);
+                    next_id += 1;
+                    sent += 1;
+                }
+            }
+            if end {
+                ended.set(true);
+                eprintln!("[live-map] end of the recording ({sent} keyframes sent), waiting for the last results");
+            }
+        }
+        let mut changed = false;
+        while let Ok(m) = worker.rx.try_recv() {
+            changed |= map.apply(scene, m);
+        }
+        changed
+    };
+    if snapshot.is_some() {
+        while !ended.get() {
+            poll(&mut scene);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    } else {
+        bumblebee::scene_view::run_live(&mut scene, &out, "bumblebee live-map", &mut poll)?;
+    }
+    if let Some(e) = err {
+        eprintln!("[live-map] sending to the worker failed: {e:#}");
+    }
+    eprintln!("[live-map] stopping the worker");
+    worker.finish(&mut |m| { map.apply(&mut scene, m); }, Duration::from_secs(60));
+    map.save(&scene);
+    eprintln!("[live-map] scene saved to {} ({} keyframes, {} points) — reopen with `bumblebee scene {}`", out.display(), scene.kfs.len(), scene.points.len(), out.display());
+    if let Some(snap) = snapshot {
+        bumblebee::scene_view::run_full(&mut scene, &out, "bumblebee live-map", Some(&snap), None)?;
     }
     Ok(())
 }

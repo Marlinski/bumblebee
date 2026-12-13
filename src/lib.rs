@@ -4,6 +4,7 @@ pub mod cheat;
 pub mod drone;
 pub mod esp;
 pub mod link;
+pub mod livemap;
 pub mod mission;
 pub mod protocol;
 pub mod recorder;

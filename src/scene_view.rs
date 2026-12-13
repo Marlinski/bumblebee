@@ -313,7 +313,7 @@ fn run_core(
     let mut r = Raster { buf: vec![0; W * H], z: vec![f32::INFINITY; W * H], f: W as f64 * 0.7, eye: V3::zeros(), right: V3::zeros(), cup: V3::zeros(), fwd: V3::zeros() };
     let bg = 0x10141b;
     let (c_cam, c_traj, c_grid) = (0x6fa2ff, 0xffa733, 0x2a3441);
-    let cam = scene.cam;
+
 
     loop {
         if let Some(p) = poll.as_mut() {
@@ -326,6 +326,7 @@ fn run_core(
             }
         }
         let fr = dv.extent * 0.12; // frustum depth
+        let cam = scene.cam;
         if let Some(win) = win.as_mut() {
         if !win.is_open() || win.is_key_down(Key::Escape) {
             break;
