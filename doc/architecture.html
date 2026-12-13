@@ -79,7 +79,7 @@ footer { margin-top: 64px; color: var(--dim); font-size: 13px; }
 <p class="lede">Piloter des drones-jouets WiFi depuis un PC, en Rust, puis reconstruire la pièce en 3D à partir de leur vidéo. Cette page présente l'architecture, couche par couche.</p>
 <nav>
   <a href="#vue">Vue d'ensemble</a><a href="#drones">1 · Drones</a><a href="#bridge">2 · Pont ESP32</a>
-  <a href="#k55">3 · Protocole K55</a><a href="#cli">4 · bumblebee</a><a href="#recon">5 · Reconstruction 3D</a><a href="#offline">5b · Pipeline hors ligne</a>
+  <a href="#k55">3 · Protocole K55</a><a href="#cli">4 · bumblebee</a><a href="#recon">5 · Reconstruction 3D</a><a href="#offline">5b · Pipeline hors ligne</a><a href="#fusion">5c · Fusion et boucles</a>
   <a href="#concepts">Concepts</a><a href="#scene">Format de scène</a><a href="#next">Suite</a>
 </nav>
 
@@ -451,7 +451,92 @@ bumblebee cheat          # l'antisèche illustrée dans le terminal</div>
   <div class="card"><div class="k" style="color:var(--b)">3–24 %</div><div class="l">erreur de recollement selon le paquet (un raté sur 10)</div></div>
   <div class="card"><div class="k" style="color:var(--c)">700 k</div><div class="l">points, plus 111 000 triangles texturés dans la scène finale</div></div>
 </div>
-<p style="color:var(--dim);font-size:13px">Limites : les recollements s'enchaînent de proche en proche, sans fermeture de boucle, donc les petites erreurs s'additionnent (murs parfois doublés). La correction prévue est une optimisation globale de tous les paquets.</p>
+<p style="color:var(--dim);font-size:13px">Limite : les recollements s'enchaînent de proche en proche, donc les petites erreurs s'additionnent (murs parfois doublés). La fermeture de boucle (section 5c) corrige cette dérive.</p>
+
+<!-- ===================================================================== FUSION + LOOPS -->
+<h2 id="fusion"><span class="n" style="background:var(--d)">5c</span>Fusion et fermeture de boucle</h2>
+<p class="sub">Deux étapes après VGGT : elles transforment des centaines de surfaces empilées en une scène nette. Exemple réel : le vol de la Broadream, 4,5 min, 424 images.</p>
+
+<div class="grid g2">
+  <div class="panel">
+    <h3>Fusion volumétrique (TSDF)</h3>
+    <svg viewBox="0 0 480 220" role="img" aria-label="Chaque caméra vote dans une grille de voxels">
+      <g stroke="var(--line)">
+        <g fill="none">
+          <rect x="160" y="40" width="300" height="150"/>
+          <path d="M190 40v150M220 40v150M250 40v150M280 40v150M310 40v150M340 40v150M370 40v150M400 40v150M430 40v150M160 70h300M160 100h300M160 130h300M160 160h300"/>
+        </g>
+      </g>
+      <g fill="var(--c)" opacity="0.35"><rect x="310" y="40" width="30" height="150"/></g>
+      <g fill="var(--e)" opacity="0.25"><rect x="340" y="40" width="30" height="150"/></g>
+      <line x1="340" y1="34" x2="340" y2="196" stroke="var(--ink)" stroke-width="3"/>
+      <text x="160" y="212" font-size="12">surface = là où le vote change de signe</text>
+      <path d="M30 70 l26 -12 l0 24 z" fill="var(--soft-b)" stroke="var(--b)"/><path d="M30 150 l26 -12 l0 24 z" fill="var(--soft-b)" stroke="var(--b)"/>
+      <g stroke="var(--b)" stroke-dasharray="4 3"><line x1="56" y1="70" x2="340" y2="85"/><line x1="56" y1="150" x2="340" y2="140"/></g>
+      <text x="14" y="112" font-size="12" class="dim">caméras</text>
+      <text x="246" y="28" font-size="12" style="fill:var(--c)">devant : +</text><text x="352" y="28" font-size="12" style="fill:var(--e)">derrière : −</text>
+    </svg>
+    <p style="color:var(--dim);font-size:13px;margin:6px 0 0">Chaque pixel « vote » dans une grille 3D : les cubes situés devant la surface vue reçoivent un vote +, ceux juste derrière un vote −. On fait la moyenne de tous les votes, puis on extrait une seule surface là où le signe change (algorithme <i>marching cubes</i>). Le bruit de chaque image s'annule.</p>
+  </div>
+  <div class="panel">
+    <h3>Fermeture de boucle</h3>
+    <svg viewBox="0 0 480 220" role="img" aria-label="Trajectoire qui dérive puis se referme">
+      <path d="M60 170 C 60 75, 215 50, 320 75 S 450 165, 355 200 S 170 210, 118 140" fill="none" stroke="var(--dim)" stroke-width="2.5" stroke-dasharray="6 5"/>
+      <path d="M60 170 C 60 60, 200 40, 300 60 S 420 140, 330 180 S 140 195, 66 176" fill="none" stroke="var(--c)" stroke-width="3"/>
+      <circle cx="60" cy="170" r="7" fill="var(--a)"/><circle cx="118" cy="140" r="7" fill="none" stroke="var(--e)" stroke-width="2"/>
+      <path d="M112 146 L 70 166" stroke="var(--e)" stroke-width="2" marker-end="url(#ar)"/>
+      <text x="20" y="214" font-size="12">même endroit, 2 passages</text>
+      <text x="130" y="134" font-size="12" style="fill:var(--e)">dérive</text>
+      <text x="300" y="40" font-size="12" class="dim">- - - avant</text><text x="390" y="40" font-size="12" style="fill:var(--c)">— après</text>
+    </svg>
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;font-size:12.5px;margin-top:6px">
+      <div class="card" style="padding:10px"><b>1 · Reconnaître</b><div style="color:var(--dim)">empreinte DINOv2 de chaque image, comparaison toutes contre toutes</div></div>
+      <div class="card" style="padding:10px"><b>2 · Vérifier</b><div style="color:var(--dim)">points SIFT appariés, relevés en 3D : les deux passages doivent coïncider</div></div>
+      <div class="card" style="padding:10px"><b>3 · Répartir</b><div style="color:var(--dim)">graphe de « ressorts » entre paquets, résolu par moindres carrés</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="panel" style="margin-top:14px">
+  <h3>Comment on sait qu'on revient au même endroit : la matrice de similarité</h3>
+  <div class="grid g2" style="align-items:center">
+    <svg viewBox="0 0 260 260" style="max-width:260px;margin:0 auto" role="img" aria-label="Matrice de similarité avec diagonale et taches hors diagonale">
+      <rect x="10" y="10" width="240" height="240" fill="var(--bg)" stroke="var(--line)"/>
+      <g fill="var(--a)"><path d="M10 10 L 34 10 L 250 226 L 250 250 L 226 250 L 10 34 z" opacity="0.8"/></g>
+      <g fill="var(--a)" opacity="0.5"><rect x="150" y="40" width="22" height="16" rx="4"/><rect x="40" y="150" width="16" height="22" rx="4"/><rect x="200" y="96" width="18" height="14" rx="4"/><rect x="96" y="200" width="14" height="18" rx="4"/></g>
+      <g fill="var(--b)"><circle cx="161" cy="48" r="5"/><circle cx="48" cy="161" r="5"/><circle cx="209" cy="103" r="5"/><circle cx="103" cy="209" r="5"/></g>
+      <text x="130" y="8" font-size="11" class="dim" text-anchor="middle" dy="-0">temps →</text>
+    </svg>
+    <div style="font-size:14px">
+      <p style="margin:0 0 8px">Chaque image est résumée par un vecteur (l'empreinte calculée par DINOv2). Pour chaque paire d'images on calcule leur ressemblance, et on range les valeurs dans un tableau, image par image :</p>
+      <p style="margin:0 0 6px"><span class="chip tag-a">diagonale</span> les images voisines dans le temps se ressemblent toujours</p>
+      <p style="margin:0 0 6px"><span class="chip tag-a">tache hors diagonale</span> deux moments éloignés qui voient la même chose</p>
+      <p style="margin:0"><span class="chip tag-b">point bleu</span> candidat de boucle retenu, puis vérifié en 3D</p>
+    </div>
+  </div>
+</div>
+
+<div class="grid g4" style="margin-top:14px">
+  <div class="card"><div class="k" style="color:var(--d)">424 → 1</div><div class="l">surfaces superposées → une seule surface fusionnée (≈ 270 000 triangles, 3 s)</div></div>
+  <div class="card"><div class="k" style="color:var(--a)">48 → 5</div><div class="l">candidats de boucle → boucles confirmées (vérification stricte)</div></div>
+  <div class="card"><div class="k" style="color:var(--c)">20,6 → 4,5 %</div><div class="l">écart aux endroits revisités, avant → après (médiane, en % de la taille de la scène)</div></div>
+  <div class="card"><div class="k" style="color:var(--b)">~1 min</div><div class="l">fermeture de boucle sur le laptop, sans GPU ni nouveau calcul VGGT</div></div>
+</div>
+
+<div class="panel" style="margin-top:14px">
+  <h3>Chaque étape garde son dossier (rien n'est écrasé)</h3>
+  <svg viewBox="0 0 1040 90">
+    <g font-size="12.5">
+      <rect x="0" y="20" width="180" height="50" rx="10" fill="var(--soft-a)" stroke="var(--a)"/><text x="90" y="42" text-anchor="middle" class="mono">images/</text><text x="90" y="60" text-anchor="middle" class="dim">vol enregistré</text>
+      <rect x="215" y="20" width="180" height="50" rx="10" fill="var(--soft-d)" stroke="var(--d)"/><text x="305" y="42" text-anchor="middle" class="mono">vggt_chunks/</text><text x="305" y="60" text-anchor="middle" class="dim">cache VGGT par paquet</text>
+      <rect x="430" y="20" width="180" height="50" rx="10" fill="var(--panel)" stroke="var(--line)"/><text x="520" y="42" text-anchor="middle" class="mono">vggt_work/</text><text x="520" y="60" text-anchor="middle" class="dim">poses + profondeurs</text>
+      <rect x="645" y="20" width="180" height="50" rx="10" fill="var(--soft-c)" stroke="var(--c)"/><text x="735" y="42" text-anchor="middle" class="mono">vggt_tsdf/</text><text x="735" y="60" text-anchor="middle" class="dim">surface fusionnée</text>
+      <rect x="860" y="20" width="180" height="50" rx="10" fill="var(--soft-c)" stroke="var(--c)" stroke-width="2"/><text x="950" y="42" text-anchor="middle" class="mono">vggt_loop/</text><text x="950" y="60" text-anchor="middle" class="dim">+ boucles fermées</text>
+    </g>
+    <g stroke="var(--dim)" stroke-width="2" marker-end="url(#ar)"><line x1="180" y1="45" x2="211" y2="45"/><line x1="395" y1="45" x2="426" y2="45"/><line x1="610" y1="45" x2="641" y2="45"/><path d="M520 70 C 520 88, 950 88, 950 74" fill="none"/></g>
+  </svg>
+  <p style="color:var(--dim);font-size:13px;margin:4px 0 0">Dans le viewer : <code>F</code> bascule entre la surface fusionnée (<code>mesh_color.ply</code>) et les surfaces texturées image par image. Les calculs lourds sur le laptop tournent dans une enveloppe mémoire limitée (<code>systemd-run -p MemoryMax=4G</code>).</p>
+</div>
 
 <!-- ===================================================================== CONCEPTS -->
 <h2 id="concepts"><span class="n" style="background:var(--d)">★</span>Les concepts en un coup d'œil</h2>
@@ -510,7 +595,7 @@ bumblebee cheat          # l'antisèche illustrée dans le terminal</div>
 <!-- ===================================================================== NEXT -->
 <h2 id="next"><span class="n" style="background:var(--ink);color:var(--bg)">→</span>La suite</h2>
 <div class="grid g3">
-  <div class="card" style="border-left:4px solid var(--d)"><h3>Scène complète</h3><div class="l">Poses COLMAP sur tout le vol, VGGT par paquets d'images, puis fusion des profondeurs en une seule surface propre.</div></div>
+  <div class="card" style="border-left:4px solid var(--d)"><h3>Netteté</h3><div class="l">Plus de boucles validées, et un ajustement image par image plutôt que paquet par paquet.</div></div>
   <div class="card" style="border-left:4px solid var(--d)"><h3>Gaussian splat</h3><div class="l">Brush (Rust) à partir des poses, pour un rendu photoréaliste de la pièce.</div></div>
   <div class="card" style="border-left:4px solid var(--d)"><h3>Calcul déporté générique</h3><div class="l">Une option <code>--remote user@machine</code> : bumblebee envoie le calcul lourd à n'importe quelle machine avec un GPU, via ssh.</div></div>
   <div class="card" style="border-left:4px solid var(--d)"><h3>Reconstruction en temps réel</h3><div class="l">Environ 1 à 2 images/s envoyées au GPU, une scène qui se remplit en direct et les zones jamais vues affichées pour aller les filmer.</div></div>
